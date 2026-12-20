@@ -212,6 +212,63 @@ fn save_position(p: POINT) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Settings {
+    topmost: bool,
+    autonomy: bool,
+    cross_monitor: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            topmost: false,
+            autonomy: true,
+            cross_monitor: false,
+        }
+    }
+}
+
+fn settings_file() -> Option<PathBuf> {
+    crate::account::directory()
+        .ok()
+        .map(|p| p.join("settings.json"))
+}
+
+fn load_settings() -> Settings {
+    let mut s = Settings::default();
+    let Some(path) = settings_file() else {
+        return s;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return s;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return s;
+    };
+    if let Some(b) = v["topmost"].as_bool() {
+        s.topmost = b;
+    }
+    if let Some(b) = v["autonomy"].as_bool() {
+        s.autonomy = b;
+    }
+    if let Some(b) = v["cross_monitor"].as_bool() {
+        s.cross_monitor = b;
+    }
+    s
+}
+
+fn save_settings(s: Settings) {
+    if let Some(path) = settings_file() {
+        let data = serde_json::json!({
+            "topmost": s.topmost,
+            "autonomy": s.autonomy,
+            "cross_monitor": s.cross_monitor,
+        });
+        let _ = std::fs::write(path, data.to_string());
+    }
+}
+
 fn startup_enabled() -> bool {
     unsafe {
         let mut key: HKEY = null_mut();
@@ -582,9 +639,10 @@ pub fn run() -> Result<()> {
         let mut anchor = pos;
         let mut walk_x = pos.x as f32;
         let mut walk_y = pos.y as f32;
+        let initial = load_settings();
         surface.paint(hwnd, pos, &still, None, Pose::default(), &[])?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        apply_zorder(hwnd, false);
+        apply_zorder(hwnd, initial.topmost);
 
         let mut tray = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as _,
@@ -608,9 +666,9 @@ pub fn run() -> Result<()> {
         thread::spawn(move || chat::run(tx));
 
         let mut rng = Rng::new();
-        let mut topmost = false;
-        let mut autonomy = true;
-        let mut cross_monitor = false;
+        let mut topmost = initial.topmost;
+        let mut autonomy = initial.autonomy;
+        let mut cross_monitor = initial.cross_monitor;
         let mut visible = true;
         let mut dirty = true;
         let mut drag: Option<(POINT, POINT, POINT, bool)> = None;
@@ -1577,6 +1635,11 @@ pub fn run() -> Result<()> {
                 ),
                 TOGGLE_CROSS_MONITOR => {
                     cross_monitor = !cross_monitor;
+                    save_settings(Settings {
+                        topmost,
+                        autonomy,
+                        cross_monitor,
+                    });
                 }
                 TOGGLE_STARTUP => {
                     let enable = !startup_enabled();
@@ -1612,9 +1675,19 @@ pub fn run() -> Result<()> {
                 TOGGLE_TOPMOST => {
                     topmost = !topmost;
                     apply_zorder(hwnd, topmost);
+                    save_settings(Settings {
+                        topmost,
+                        autonomy,
+                        cross_monitor,
+                    });
                 }
                 TOGGLE_AUTONOMY => {
                     autonomy = !autonomy;
+                    save_settings(Settings {
+                        topmost,
+                        autonomy,
+                        cross_monitor,
+                    });
                     occluded_since = None;
                     if !autonomy
                         && matches!(
