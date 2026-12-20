@@ -394,6 +394,7 @@ enum Life {
     Idle,
     Stroll { target_x: f32, dir: f32 },
     Evade { target_x: f32, target_y: f32, dir: f32, speed: f32 },
+    Hop { hops: u8, dir: f32 },
     Playing,
     Peek,
     Dozing,
@@ -412,6 +413,7 @@ impl Life {
             Life::Idle
             | Life::Stroll { .. }
             | Life::Evade { .. }
+            | Life::Hop { .. }
             | Life::Dozing
             | Life::ReactPoke => CALL_IDLE,
             Life::Playing => MAKING,
@@ -889,12 +891,12 @@ pub fn run() -> Result<()> {
                                         (Life::Dozing, rng.range(50.0, 95.0))
                                     } else {
                                         let r = rng.f32();
-                                        let doze_p = if late_night { 0.35 } else { 0.14 };
+                                        let doze_p = if late_night { 0.26 } else { 0.10 };
                                         if r < doze_p {
                                             (Life::Dozing, rng.range(30.0, 60.0))
-                                        } else if r < doze_p + 0.34 && clips[MAKING].is_some() {
-                                            (Life::Playing, rng.range(10.0, 16.0))
-                                        } else if r < doze_p + 0.72 {
+                                        } else if r < doze_p + 0.26 && clips[MAKING].is_some() {
+                                            (Life::Playing, rng.range(10.0, 15.0))
+                                        } else if r < doze_p + 0.56 {
                                             let mon = monitor_info(pos).rcMonitor;
                                             let side_pad = (WIDTH - EDGE) / 2;
                                             let min_x = (anchor.x - 90).max(mon.left - side_pad) as f32;
@@ -918,6 +920,28 @@ pub fn run() -> Result<()> {
                                                 },
                                                 dur,
                                             )
+                                        } else if r < doze_p + 0.76 {
+                                            let hops = match rng.next_u32() % 5 {
+                                                0 => 1,
+                                                4 => 3,
+                                                _ => 2,
+                                            };
+                                            let dir_sign = if rng.f32() < 0.5 { -1.0 } else { 1.0 };
+                                            if hops >= 2 {
+                                                let px = WIDTH as f32 * 0.5 + rng.range(-28.0, 28.0);
+                                                spawn_particle(
+                                                    &mut particles,
+                                                    if rng.f32() < 0.5 {
+                                                        ParticleKind::Sparkle
+                                                    } else {
+                                                        ParticleKind::Note
+                                                    },
+                                                    px,
+                                                    TOP as f32 + 12.0,
+                                                    &mut rng,
+                                                );
+                                            }
+                                            (Life::Hop { hops, dir: dir_sign }, hops as f32 * 0.78)
                                         } else {
                                             (Life::Peek, 4.8)
                                         }
@@ -956,7 +980,7 @@ pub fn run() -> Result<()> {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
-                                        rng.range(14.0, 28.0),
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut transition,
@@ -1015,7 +1039,7 @@ pub fn run() -> Result<()> {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
-                                        rng.range(14.0, 28.0),
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut transition,
@@ -1048,7 +1072,7 @@ pub fn run() -> Result<()> {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
-                                        rng.range(14.0, 28.0),
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut transition,
@@ -1102,7 +1126,7 @@ pub fn run() -> Result<()> {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
-                                        rng.range(14.0, 26.0),
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut transition,
@@ -1127,7 +1151,7 @@ pub fn run() -> Result<()> {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
-                                        rng.range(14.0, 26.0),
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut transition,
@@ -1137,16 +1161,19 @@ pub fn run() -> Result<()> {
                                 }
                             }
                             Life::Greeting
+                            | Life::Hop { .. }
                             | Life::Peek
                             | Life::ReactPet
                             | Life::ReactCelebrate
                             | Life::ReactPoke
                             | Life::ReactPokeMulti => {
-                                if state_secs >= state_duration {
+                                if state_secs >= state_duration
+                                    || (matches!(life, Life::Hop { .. }) && !autonomy)
+                                {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
-                                        rng.range(14.0, 28.0),
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut transition,
@@ -1201,6 +1228,30 @@ pub fn run() -> Result<()> {
                             extra_tilt = phase.sin() * 0.12 + dir * 0.04;
                             extra_sy = -land * 0.055;
                         }
+                        Life::Hop { hops, dir } => {
+                            let cycle = 0.78f32;
+                            let idx = (state_secs / cycle).floor() as u8;
+                            if idx < hops {
+                                let t = (state_secs % cycle) / cycle;
+                                let sign = if idx % 2 == 0 { dir } else { -dir };
+                                if t < 0.22 {
+                                    // Gentle anticipation crouch before takeoff.
+                                    let u = t / 0.22;
+                                    extra_sy = -(u * std::f32::consts::PI).sin() * 0.08;
+                                } else if t < 0.78 {
+                                    // Soft parabolic hop.
+                                    let u = (t - 0.22) / 0.56;
+                                    let arc = 4.0 * u * (1.0 - u);
+                                    extra_y = -arc * 22.0;
+                                    extra_sy = arc * 0.055;
+                                    extra_tilt = sign * arc * 0.055;
+                                } else {
+                                    // Soft landing squash.
+                                    let u = (t - 0.78) / 0.22;
+                                    extra_sy = -(u * std::f32::consts::PI).sin() * 0.075;
+                                }
+                            }
+                        }
                         Life::Dozing => {
                             // Slow peaceful breathing + sleepy sway.
                             extra_sy = (state_secs * 1.35).sin() * 0.018;
@@ -1217,7 +1268,7 @@ pub fn run() -> Result<()> {
                         scale_y: sy,
                         tilt: (tilt.val + extra_tilt).clamp(-0.28, 0.28),
                         offset_x: 0.0,
-                        offset_y: (offset_y.val + extra_y).clamp(-26.0, 12.0),
+                        offset_y: (offset_y.val + extra_y).clamp(-56.0, 12.0),
                         flip_x: false,
                         shadow: if life.has_ground_shadow() { 1.0 } else { 0.0 },
                     };
@@ -1287,12 +1338,15 @@ pub fn run() -> Result<()> {
                                 *moved = true;
                                 if matches!(
                                     life,
-                                    Life::Stroll { .. } | Life::Evade { .. } | Life::Dozing
+                                    Life::Stroll { .. }
+                                        | Life::Evade { .. }
+                                        | Life::Hop { .. }
+                                        | Life::Dozing
                                 ) {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
-                                        rng.range(14.0, 26.0),
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut transition,
@@ -1550,7 +1604,11 @@ pub fn run() -> Result<()> {
                     if !autonomy
                         && matches!(
                             life,
-                            Life::Stroll { .. } | Life::Evade { .. } | Life::Playing | Life::Peek
+                            Life::Stroll { .. }
+                                | Life::Evade { .. }
+                                | Life::Hop { .. }
+                                | Life::Playing
+                                | Life::Peek
                         )
                     {
                         switch_life(
