@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{Media::MediaFoundation::*, System::WinRT::*};
-use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETLIMITTEXT, ODS_SELECTED, ODS_DISABLED};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -66,10 +66,85 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
     }
 }
+const CREAM: u32 = 0x00ebf7ff;
+const INK: u32 = 0x00324058;
+const PAPER: u32 = 0x00ffffff;
+
 unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_CLOSE => {
+                ShowWindow(hwnd, SW_HIDE);
+                0
+            }
+            WM_LBUTTONDOWN => DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as _, lp),
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                let dc = wp as HDC;
+                let color = if GetDlgCtrlID(lp as HWND) == 4 { CREAM } else { PAPER };
+                SetTextColor(dc, INK);
+                SetBkColor(dc, color);
+                SetDCBrushColor(dc, color);
+                GetStockObject(DC_BRUSH) as _
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let brush = GetStockObject(DC_BRUSH);
+                let old = SelectObject(dc, brush);
+                let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                SetDCBrushColor(dc, CREAM);
+                FillRect(dc, &ps.rcPaint, brush);
+                SetDCBrushColor(dc, PAPER);
+                RoundRect(dc, 14, 50, 406, 204, 32, 32);
+                RoundRect(dc, 14, 216, 316, 258, 42, 42);
+                // Jolly's hood, eyes and cheeks.
+                SetDCBrushColor(dc, 0x00a1d9ff);
+                Ellipse(dc, 17, 8, 53, 44);
+                SetDCBrushColor(dc, CREAM);
+                Ellipse(dc, 20, 14, 50, 41);
+                SetDCBrushColor(dc, INK);
+                Ellipse(dc, 28, 23, 32, 29);
+                Ellipse(dc, 38, 23, 42, 29);
+                SetDCBrushColor(dc, 0x009fa5ff);
+                Ellipse(dc, 23, 29, 30, 33);
+                Ellipse(dc, 40, 29, 47, 33);
+                SelectObject(dc, pen);
+                SelectObject(dc, old);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_DRAWITEM => {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                let dc = item.hDC;
+                let mut r = item.rcItem;
+                let close = item.CtlID == 5;
+                let color = if item.itemState & ODS_DISABLED != 0 {
+                    0x00d3dceb
+                } else if item.itemState & ODS_SELECTED != 0 {
+                    0x00828bf1
+                } else if close {
+                    CREAM
+                } else {
+                    0x00a6afff
+                };
+                let brush = GetStockObject(DC_BRUSH);
+                let old = SelectObject(dc, brush);
+                let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                SetDCBrushColor(dc, CREAM);
+                FillRect(dc, &r, brush);
+                SetDCBrushColor(dc, color);
+                RoundRect(dc, 0, 0, r.right, r.bottom, r.bottom, r.bottom);
+                let font = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT);
+                SetBkMode(dc, TRANSPARENT as _);
+                SetTextColor(dc, INK);
+                DrawTextW(dc, if close { w!("×") } else { w!("送信") }, -1, &mut r,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(dc, font);
+                SelectObject(dc, pen);
+                SelectObject(dc, old);
+                1
+            }
+            WM_COMMAND if wp & 65535 == 5 => {
                 ShowWindow(hwnd, SW_HIDE);
                 0
             }
@@ -178,6 +253,8 @@ struct Editor {
     input: HWND,
     send: HWND,
     history: HWND,
+    title: HWND,
+    font: HFONT,
 }
 impl Editor {
     fn create(owner: HWND, instance: HINSTANCE) -> Self {
@@ -186,16 +263,18 @@ impl Editor {
                 WS_EX_TOOLWINDOW,
                 EDIT_CLASS,
                 w!("Muse"),
-                WS_CAPTION | WS_SYSMENU,
+                WS_POPUP | WS_CLIPCHILDREN,
                 0,
                 0,
-                390,
-                204,
+                420,
+                272,
                 owner,
                 null_mut(),
                 instance,
                 null(),
             );
+            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, 421, 273, 44, 44), 0);
+            let font = CreateFontW(-17, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Yu Gothic UI"));
             let control = |class, style, x, y, width, height, id: usize, label| {
                 let h = CreateWindowExW(
                     0,
@@ -211,41 +290,26 @@ impl Editor {
                     instance,
                     null(),
                 );
-                SendMessageW(h, WM_SETFONT, GetStockObject(DEFAULT_GUI_FONT) as _, 1);
+                SendMessageW(h, WM_SETFONT, font as _, 1);
                 h
             };
+            let title = control(w!("STATIC"), 0x4080 /* SS_ENDELLIPSIS | SS_NOPREFIX */, 64, 14, 300, 26, 4, w!("Muse"));
+            let button = BS_OWNERDRAW as u32 | WS_TABSTOP;
+            control(w!("BUTTON"), button, 370, 8, 34, 34, 5, w!("閉じる"));
             let history = control(
-                w!("EDIT"),
-                ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL,
-                12,
-                10,
-                348,
-                92,
-                3,
-                w!(""),
+                w!("EDIT"), ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL,
+                30, 64, 362, 126, 3, w!(""),
             );
             let input = control(
-                w!("EDIT"),
-                WS_BORDER | ES_AUTOHSCROLL as u32 | WS_TABSTOP,
-                12,
-                114,
-                270,
-                30,
-                2,
-                w!(""),
+                w!("EDIT"), ES_AUTOHSCROLL as u32 | WS_TABSTOP,
+                30, 226, 270, 24, 2, w!(""),
             );
             SendMessageW(input, EM_SETLIMITTEXT, 4096, 0);
-            let send = control(
-                w!("BUTTON"),
-                BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
-                288,
-                113,
-                72,
-                32,
-                1,
-                w!("送信"),
-            );
+            SendMessageW(input, EM_SETCUEBANNER, 1, w!("メッセージを書く") as _);
+            let send = control(w!("BUTTON"), button, 326, 216, 80, 42, 1, w!("送信"));
             Self {
+                title,
+                font,
                 hwnd,
                 input,
                 send,
@@ -262,8 +326,8 @@ impl Editor {
             SetWindowPos(
                 self.hwnd,
                 HWND_TOP,
-                p.x.clamp(area.left, (area.right - 390).max(area.left)),
-                (p.y + TOP - 210).max(area.top),
+                (p.x - 50).clamp(area.left, (area.right - 420).max(area.left)),
+                (p.y + TOP - 280).max(area.top),
                 0,
                 0,
                 SWP_NOSIZE | SWP_SHOWWINDOW,
@@ -322,7 +386,7 @@ pub fn run() -> Result<()> {
             lpszClassName: EDIT_CLASS,
             lpfnWndProc: Some(editor_proc),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+
             ..class
         });
         let hwnd = CreateWindowExW(
@@ -410,7 +474,7 @@ pub fn run() -> Result<()> {
                                     sending = false;
                                     EnableWindow(editor.input, 1);
                                     SetWindowTextW(
-                                        editor.hwnd,
+                                        editor.title,
                                         w!("Muse — 送信結果を確認できません"),
                                     );
                                 }
@@ -441,12 +505,12 @@ pub fn run() -> Result<()> {
                                 EnableWindow(editor.input, 1);
                                 if ok {
                                     SetWindowTextW(editor.input, w!(""));
-                                    SetWindowTextW(editor.hwnd, w!("Muse"));
+                                    SetWindowTextW(editor.title, w!("Muse"));
                                     ShowWindow(editor.hwnd, SW_HIDE);
                                     motion = 3;
                                     began = Instant::now();
                                 } else {
-                                    SetWindowTextW(editor.hwnd, w!("Muse — 送信できませんでした"));
+                                    SetWindowTextW(editor.title, w!("Muse — 送信できませんでした"));
                                 }
                             }
                             Event::Reply(source, text) => {
@@ -603,7 +667,7 @@ pub fn run() -> Result<()> {
                         } else {
                             format!("Muse  ·  {session}")
                         };
-                        SetWindowTextW(editor.hwnd, wide(&title).as_ptr());
+                        SetWindowTextW(editor.title, wide(&title).as_ptr());
                         SetWindowTextW(editor.history, wide(&text.replace("\r\n", "\n").replace('\n', "\r\n")).as_ptr());
                         dirty = true;
                     }
@@ -627,6 +691,7 @@ pub fn run() -> Result<()> {
         Shell_NotifyIconW(NIM_DELETE, &tray);
         DestroyIcon(tray.hIcon);
         DestroyWindow(hwnd);
+        DeleteObject(editor.font);
         Ok(())
     }
 }
