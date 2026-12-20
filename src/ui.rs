@@ -100,9 +100,8 @@ fn constrain(p: POINT) -> POINT {
     let min_x = mon.left - side_pad;
     let max_x = (mon.right - WIDTH + side_pad).max(min_x);
     let min_y = mon.top - TOP;
-    // Allow placing all the way down to (and slightly past) the very bottom of the monitor,
-    // while keeping at least the top of the head reachable.
-    let max_y = (mon.bottom - TOP - 48).max(min_y);
+    // Stop right when the feet touch the bottom edge of the monitor.
+    let max_y = (mon.bottom - TOP - EDGE + 8).max(min_y);
     POINT {
         x: p.x.clamp(min_x, max_x),
         y: p.y.clamp(min_y, max_y),
