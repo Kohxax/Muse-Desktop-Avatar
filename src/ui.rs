@@ -10,7 +10,10 @@ use image::RgbaImage;
 use std::{
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -40,6 +43,44 @@ const RUN_SUBKEY: windows_sys::core::PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: windows_sys::core::PCWSTR = w!("MuseDesktop");
 
+static TOPMOST: AtomicBool = AtomicBool::new(false);
+
+fn apply_zorder(hwnd: HWND, topmost: bool) {
+    TOPMOST.store(topmost, Ordering::Relaxed);
+    unsafe {
+        if topmost {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        } else {
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -47,6 +88,15 @@ fn wide(s: &str) -> Vec<u16> {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_WINDOWPOSCHANGING => {
+                if !TOPMOST.load(Ordering::Relaxed) && lp != 0 {
+                    let wp = &mut *(lp as *mut WINDOWPOS);
+                    if (wp.flags & SWP_NOZORDER) == 0 && wp.hwndInsertAfter != HWND_NOTOPMOST {
+                        wp.hwndInsertAfter = HWND_BOTTOM;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_CLOSE => {
                 PostQuitMessage(0);
                 0
@@ -279,6 +329,9 @@ fn context(
             null(),
         );
         DestroyMenu(menu);
+        if !topmost {
+            apply_zorder(hwnd, false);
+        }
         if cmd > 0 {
             PostMessageW(hwnd, cmd as _, 0, 0);
         }
@@ -532,6 +585,7 @@ pub fn run() -> Result<()> {
         let mut walk_y = pos.y as f32;
         surface.paint(hwnd, pos, &still, None, Pose::default(), &[])?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        apply_zorder(hwnd, false);
 
         let mut tray = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as _,
@@ -1472,18 +1526,8 @@ pub fn run() -> Result<()> {
                     }
                 }
                 TOGGLE_TOPMOST => {
-                    if SetWindowPos(
-                        hwnd,
-                        if topmost { HWND_NOTOPMOST } else { HWND_TOPMOST },
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    ) != 0
-                    {
-                        topmost = !topmost;
-                    }
+                    topmost = !topmost;
+                    apply_zorder(hwnd, topmost);
                 }
                 TOGGLE_AUTONOMY => {
                     autonomy = !autonomy;
@@ -1520,6 +1564,9 @@ pub fn run() -> Result<()> {
                         visible = !visible;
                     }
                     ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    if visible {
+                        apply_zorder(hwnd, topmost);
+                    }
                     SetTimer(hwnd, 1, if visible { 16 } else { 500 }, None);
                     dirty = true;
                 }
