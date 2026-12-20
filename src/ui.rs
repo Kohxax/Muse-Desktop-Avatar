@@ -552,6 +552,11 @@ fn load_clips(dir: PathBuf, indices: Vec<usize>, out: mpsc::Sender<(PathBuf, usi
     });
 }
 
+enum FrameSource<'a> {
+    Still(&'a RgbaImage),
+    Video(&'a video::Frame),
+}
+
 fn resolve_frame<'a>(
     clips: &'a [Option<Clip>; MOTIONS.len()],
     still: &'a RgbaImage,
@@ -559,10 +564,10 @@ fn resolve_frame<'a>(
     life: Life,
     elapsed_ms: u64,
     ping_pong: bool,
-) -> (&'a RgbaImage, usize) {
+) -> (FrameSource<'a>, usize) {
     if life == Life::Dozing {
         if let Some(img) = sleep_still {
-            return (img, 900_000);
+            return (FrameSource::Still(img), 900_000);
         }
     }
     let motion = life.motion();
@@ -578,7 +583,7 @@ fn resolve_frame<'a>(
         (motion, None)
     };
     let Some(c) = clip else {
-        return (still, actual_motion * 10000);
+        return (FrameSource::Still(still), 900_001);
     };
     let effective_ms = if ping_pong {
         let phase = elapsed_ms % 1100;
@@ -587,7 +592,7 @@ fn resolve_frame<'a>(
         elapsed_ms
     };
     let idx = (effective_ms / c.ms) as usize % c.frames.len();
-    (&c.frames[idx], actual_motion * 10000 + idx)
+    (FrameSource::Video(&c.frames[idx]), actual_motion * 10000 + idx)
 }
 
 fn spawn_particle(
@@ -804,6 +809,7 @@ pub fn run() -> Result<()> {
                                 if manual {
                                     syncing = false;
                                     sleep_still = video::load_custom_still("sleep", EDGE as u32);
+                                    prev_stamp = usize::MAX;
                                     dirty = true;
                                 }
                                 let mut updated = false;
@@ -819,6 +825,7 @@ pub fn run() -> Result<()> {
                                                 )
                                                 .to_rgba8();
                                             clips = Default::default();
+                                            prev_stamp = usize::MAX;
                                             load_clips(dir.clone(), load_order.clone(), media.clone());
                                             dirty = true;
                                             updated = true;
@@ -1070,6 +1077,7 @@ pub fn run() -> Result<()> {
                             continue;
                         }
                         clips[i] = Some(clip);
+                        prev_stamp = usize::MAX;
                         dirty = true;
                     }
 
@@ -1668,8 +1676,13 @@ pub fn run() -> Result<()> {
                         .as_ref()
                         .zip(blend_t)
                         .map(|((img, _), t)| (img, t));
-                    surface.paint(hwnd, pos, frame, prev_ref, pose, &particles)?;
-                    last_drawn = frame.clone();
+                    if prev_stamp != stamp {
+                        match frame {
+                            FrameSource::Still(img) => last_drawn.copy_from_slice(img.as_raw()),
+                            FrameSource::Video(frame) => frame.unpack_into(&mut last_drawn)?,
+                        }
+                    }
+                    surface.paint(hwnd, pos, &last_drawn, prev_ref, pose, &particles)?;
                     prev_stamp = stamp;
                     dirty = false;
                 }

@@ -84,8 +84,35 @@ impl Reader {
 }
 
 pub struct Clip {
-    pub frames: Vec<RgbaImage>,
+    pub frames: Vec<Frame>,
     pub ms: u64,
+}
+
+pub struct Frame {
+    start: usize,
+    end: usize,
+    data: Box<[u8]>,
+}
+
+impl Frame {
+    fn pack(image: RgbaImage) -> Self {
+        // Trim the empty ends. LZ4 encodes gaps between rows without a separate crop buffer.
+        let pixels = image.as_raw();
+        let start = pixels.iter().position(|&b| b != 0).unwrap_or(0);
+        let end = pixels.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        let data = lz4_flex::block::compress(&pixels[start..end]).into_boxed_slice();
+        Self { start, end, data }
+    }
+
+    pub fn unpack_into(&self, image: &mut RgbaImage) -> Result<()> {
+        let pixels: &mut [u8] = image.as_mut();
+        pixels[..self.start].fill(0);
+        pixels[self.end..].fill(0);
+        if self.start != self.end {
+            lz4_flex::block::decompress_into(&self.data, &mut pixels[self.start..self.end])?;
+        }
+        Ok(())
+    }
 }
 
 fn flood_bg_distance(w: usize, h: usize, is_bg: impl Fn(usize, usize) -> bool) -> Vec<u8> {
@@ -307,7 +334,7 @@ fn decode_dark_only(dark_path: &Path, edge: u32) -> Result<Clip> {
             first = Some(time);
         }
         matte_dark_bg(&mut d);
-        frames.push(fit_full_body(&d, bounds, edge, FilterType::Triangle));
+        frames.push(Frame::pack(fit_full_body(&d, bounds, edge, FilterType::Triangle)));
         last = time;
         ensure!(frames.len() <= 600, "video length");
     }
@@ -351,7 +378,7 @@ pub fn decode(dir: &Path, name: &str, edge: u32) -> Result<Clip> {
         } else {
             resize(&l, edge, edge, FilterType::Triangle)
         };
-        frames.push(frame);
+        frames.push(Frame::pack(frame));
         last = time;
         ensure!(frames.len() <= 600, "video length");
     }
