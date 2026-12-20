@@ -107,7 +107,3 @@ Open `%LOCALAPPDATA%\Muse-Desktop` in File Explorer and create only the files yo
 
 - After adding or replacing a sleep image, right-click → **Update avatar** (`アバターを更新`) and test with **Sleep** (`おやすみ`). Without a custom image, the default avatar is used.
 - After editing `sessions.txt`, choose **Exit** (`終了`) and relaunch the app.
-
-## Design Notes
-
-See [DESIGN.md](DESIGN.md) (in Japanese) for architecture and implementation details.
