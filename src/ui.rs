@@ -38,6 +38,10 @@ const TOGGLE_AUTONOMY: u32 = WM_APP + 7;
 const TOGGLE_SLEEP: u32 = WM_APP + 8;
 const TOGGLE_STARTUP: u32 = WM_APP + 9;
 const TOGGLE_CROSS_MONITOR: u32 = WM_APP + 10;
+const WAKE_UP: u32 = WM_APP + 11;
+
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
 const RUN_SUBKEY: windows_sys::core::PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -116,6 +120,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 PostMessageW(hwnd, RESET, 0, 0);
                 0
+            }
+            WM_POWERBROADCAST => {
+                if wp == PBT_APMRESUMESUSPEND || wp == PBT_APMRESUMEAUTOMATIC {
+                    PostMessageW(hwnd, WAKE_UP, 0, 0);
+                }
+                1
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -675,6 +685,7 @@ pub fn run() -> Result<()> {
         let mut dodge_check = Instant::now();
         let mut occluded_since: Option<Instant> = None;
         let mut evade_cooldown = Instant::now() - Duration::from_secs(10);
+        let mut last_wake_greet = Instant::now() - Duration::from_secs(30);
 
         let mut life = Life::Greeting;
         let mut state_began = Instant::now();
@@ -1633,6 +1644,34 @@ pub fn run() -> Result<()> {
                     life == Life::Dozing,
                     startup_enabled(),
                 ),
+                WAKE_UP => {
+                    if visible
+                        && life != Life::WorkingRemote
+                        && drag.is_none()
+                        && last_wake_greet.elapsed() >= Duration::from_secs(10)
+                    {
+                        last_wake_greet = Instant::now();
+                        occluded_since = None;
+                        evade_cooldown = Instant::now();
+                        switch_life(
+                            &mut life,
+                            Life::Greeting,
+                            4.2,
+                            &mut state_began,
+                            &mut state_duration,
+                            &mut transition,
+                            &last_drawn,
+                            &mut dirty,
+                        );
+                        offset_y.vel -= 55.0;
+                        scale_y.vel += 1.6;
+                        for _ in 0..2 {
+                            let px = WIDTH as f32 * 0.5 + rng.range(-36.0, 36.0);
+                            let py = TOP as f32 + rng.range(10.0, 32.0);
+                            spawn_particle(&mut particles, ParticleKind::Sparkle, px, py, &mut rng);
+                        }
+                    }
+                }
                 TOGGLE_CROSS_MONITOR => {
                     cross_monitor = !cross_monitor;
                     save_settings(Settings {
