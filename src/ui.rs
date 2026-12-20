@@ -39,6 +39,7 @@ const TOGGLE_SLEEP: u32 = WM_APP + 8;
 const TOGGLE_STARTUP: u32 = WM_APP + 9;
 const TOGGLE_CROSS_MONITOR: u32 = WM_APP + 10;
 const WAKE_UP: u32 = WM_APP + 11;
+const SYNC_AVATAR: u32 = WM_APP + 12;
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -337,6 +338,7 @@ fn context(
     cross_monitor: bool,
     sleeping: bool,
     startup: bool,
+    syncing: bool,
 ) {
     unsafe {
         let menu = CreatePopupMenu();
@@ -380,6 +382,16 @@ fn context(
             MF_STRING | if startup { MF_CHECKED } else { MF_UNCHECKED },
             TOGGLE_STARTUP as _,
             w!("スタートアップに登録"),
+        );
+        AppendMenuW(
+            menu,
+            if syncing { MF_GRAYED } else { MF_STRING },
+            SYNC_AVATAR as _,
+            if syncing {
+                w!("アバターを更新中…")
+            } else {
+                w!("アバターを更新")
+            },
         );
         AppendMenuW(menu, MF_STRING, RESET as _, w!("右下に戻す"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -643,7 +655,7 @@ pub fn run() -> Result<()> {
                 image::imageops::FilterType::Lanczos3,
             )
             .to_rgba8();
-        let sleep_still = video::load_custom_still("sleep", EDGE as u32);
+        let mut sleep_still = video::load_custom_still("sleep", EDGE as u32);
         let surface = Surface::new()?;
         let mut pos = load_position().unwrap_or_else(home);
         let mut anchor = pos;
@@ -673,12 +685,14 @@ pub fn run() -> Result<()> {
         load_clips(dir.clone(), load_order.clone(), media.clone());
 
         let (tx, events) = mpsc::channel();
-        thread::spawn(move || chat::run(tx));
+        let bg_tx = tx.clone();
+        thread::spawn(move || chat::run(bg_tx));
 
         let mut rng = Rng::new();
         let mut topmost = initial.topmost;
         let mut autonomy = initial.autonomy;
         let mut cross_monitor = initial.cross_monitor;
+        let mut syncing = false;
         let mut visible = true;
         let mut dirty = true;
         let mut drag: Option<(POINT, POINT, POINT, bool)> = None;
@@ -750,7 +764,13 @@ pub fn run() -> Result<()> {
                     // 1. Handle background events (avatar sync & remote Muse presence).
                     while let Ok(event) = events.try_recv() {
                         match event {
-                            Event::Synced => {
+                            Event::Synced(manual) => {
+                                if manual {
+                                    syncing = false;
+                                    sleep_still = video::load_custom_still("sleep", EDGE as u32);
+                                    dirty = true;
+                                }
+                                let mut updated = false;
                                 if let Ok(new_dir) = avatar::current() {
                                     if new_dir != dir {
                                         if let Ok(im) = image::open(new_dir.join("still.png")) {
@@ -765,6 +785,7 @@ pub fn run() -> Result<()> {
                                             clips = Default::default();
                                             load_clips(dir.clone(), load_order.clone(), media.clone());
                                             dirty = true;
+                                            updated = true;
                                             let old_icon = tray.hIcon;
                                             tray.hIcon = surface.icon(&still);
                                             Shell_NotifyIconW(NIM_MODIFY, &tray);
@@ -778,6 +799,17 @@ pub fn run() -> Result<()> {
                                             .collect();
                                         load_clips(dir.clone(), missing, media.clone());
                                     }
+                                }
+                                if manual || updated {
+                                    scale_y.vel += 1.4;
+                                    let px = WIDTH as f32 * 0.5 + rng.range(-24.0, 24.0);
+                                    spawn_particle(
+                                        &mut particles,
+                                        ParticleKind::Sparkle,
+                                        px,
+                                        TOP as f32 + 16.0,
+                                        &mut rng,
+                                    );
                                 }
                             }
                             Event::Working => {
@@ -1643,7 +1675,17 @@ pub fn run() -> Result<()> {
                     cross_monitor,
                     life == Life::Dozing,
                     startup_enabled(),
+                    syncing,
                 ),
+                SYNC_AVATAR if !syncing => {
+                    syncing = true;
+                    let tx_sync = tx.clone();
+                    thread::spawn(move || {
+                        let _ = crate::client::Client::open()
+                            .and_then(|mut c| avatar::sync(&mut c));
+                        let _ = tx_sync.send(Event::Synced(true));
+                    });
+                }
                 WAKE_UP => {
                     if visible
                         && life != Life::WorkingRemote

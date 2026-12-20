@@ -9,7 +9,7 @@ use std::{
 };
 
 pub enum Event {
-    Synced,
+    Synced(bool),
     Working,
     Reply,
 }
@@ -131,7 +131,7 @@ pub fn run(tx: Sender<Event>) {
         let started = Instant::now();
         let result = Client::open().and_then(|mut c| {
             if avatar::sync(&mut c).is_ok() {
-                let _ = tx.send(Event::Synced);
+                let _ = tx.send(Event::Synced(false));
             }
             listen(&mut c, &tx, &mut seen)
         });
