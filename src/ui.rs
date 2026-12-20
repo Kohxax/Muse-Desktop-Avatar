@@ -146,13 +146,17 @@ fn monitor_info(p: POINT) -> MONITORINFO {
     }
 }
 
-fn home() -> POINT {
-    let area = monitor_info(POINT::default()).rcWork;
+fn home_on(p: POINT) -> POINT {
+    let area = monitor_info(p).rcWork;
     // Align the feet right onto the bottom edge (compensating for the ~8px bottom margin in frames).
     POINT {
         x: area.right - WIDTH + (WIDTH - EDGE) / 2 - 8,
         y: area.bottom - TOP - EDGE + 8,
     }
+}
+
+fn home() -> POINT {
+    home_on(POINT::default())
 }
 
 fn constrain(p: POINT) -> POINT {
@@ -2031,7 +2035,10 @@ pub fn run() -> Result<()> {
                 }
                 RESET | SHOW => {
                     if msg.message == RESET {
-                        pos = home();
+                        pos = home_on(POINT {
+                            x: pos.x + WIDTH / 2,
+                            y: pos.y + TOP + EDGE / 2,
+                        });
                         anchor = pos;
                         walk_x = pos.x as f32;
                         walk_y = pos.y as f32;
