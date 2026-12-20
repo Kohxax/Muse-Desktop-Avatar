@@ -32,6 +32,7 @@ const REPLY: u32 = WM_APP + 5;
 const APPLY: u32 = WM_APP + 6;
 const RESET: u32 = WM_APP + 7;
 const EXIT: u32 = WM_APP + 8;
+const TOGGLE_TOPMOST: u32 = WM_APP + 9;
 const EDIT_CLASS: windows_sys::core::PCWSTR = w!("MuseDesktopChat");
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -126,7 +127,7 @@ fn position() -> Option<POINT> {
         y: y.parse().ok()?,
     }))
 }
-fn context(hwnd: HWND, visible: bool, online: bool) {
+fn context(hwnd: HWND, visible: bool, online: bool, topmost: bool) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(
@@ -144,6 +145,12 @@ fn context(hwnd: HWND, visible: bool, online: bool) {
             if online { MF_STRING } else { MF_GRAYED },
             REPLY as _,
             w!("メッセージを送る…"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if topmost { MF_CHECKED } else { MF_UNCHECKED },
+            TOGGLE_TOPMOST as _,
+            w!("最前面に固定"),
         );
         AppendMenuW(menu, MF_STRING, RESET as _, w!("右下に戻す"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -175,7 +182,7 @@ impl Editor {
     fn create(owner: HWND, instance: HINSTANCE) -> Self {
         unsafe {
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW,
                 EDIT_CLASS,
                 w!("Muse"),
                 WS_CAPTION | WS_SYSMENU,
@@ -253,7 +260,7 @@ impl Editor {
             });
             SetWindowPos(
                 self.hwnd,
-                HWND_TOPMOST,
+                HWND_TOP,
                 p.x.clamp(area.left, (area.right - 390).max(area.left)),
                 (p.y + TOP - 210).max(area.top),
                 0,
@@ -318,7 +325,7 @@ pub fn run() -> Result<()> {
             ..class
         });
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             name,
             w!("Muse Desktop"),
             WS_POPUP,
@@ -365,6 +372,7 @@ pub fn run() -> Result<()> {
         let (input, rx) = mpsc::channel();
         thread::spawn(move || chat::run(tx, rx));
         let mut online = false;
+        let mut topmost = false;
         let mut sending = false;
         let mut drag: Option<(POINT, POINT, bool)> = None;
         let mut motion = 0;
@@ -514,7 +522,7 @@ pub fn run() -> Result<()> {
                             });
                             SetWindowPos(
                                 hwnd,
-                                HWND_TOPMOST,
+                                HWND_TOP,
                                 pos.x,
                                 pos.y,
                                 0,
@@ -562,7 +570,21 @@ pub fn run() -> Result<()> {
                         dirty = true;
                     }
                 }
-                WM_RBUTTONUP | MENU => context(hwnd, visible, online),
+                WM_RBUTTONUP | MENU => context(hwnd, visible, online, topmost),
+                TOGGLE_TOPMOST => {
+                    if SetWindowPos(
+                        hwnd,
+                        if topmost { HWND_NOTOPMOST } else { HWND_TOPMOST },
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    ) != 0
+                    {
+                        topmost = !topmost;
+                    }
+                }
                 RESET | SHOW => {
                     if action == RESET {
                         pos = home();
