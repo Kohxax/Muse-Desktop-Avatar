@@ -2,18 +2,20 @@ use crate::avatar::matte;
 use anyhow::{Context, Result, ensure};
 use image::{
     RgbaImage,
-    imageops::{FilterType, resize},
+    imageops::{FilterType, crop_imm, overlay, resize},
 };
-use std::path::Path;
+use std::{collections::VecDeque, path::Path};
 use windows::{Win32::Media::MediaFoundation::*, core::HSTRING};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
 struct Reader {
     source: IMFSourceReader,
     w: u32,
     h: u32,
     bottom_up: bool,
 }
+
 impl Reader {
     fn open(path: &Path) -> Result<Self> {
         unsafe {
@@ -40,6 +42,7 @@ impl Reader {
             })
         }
     }
+
     fn next(&self) -> Result<Option<(i64, RgbaImage)>> {
         unsafe {
             loop {
@@ -75,25 +78,201 @@ impl Reader {
         }
     }
 }
+
 pub struct Clip {
     pub frames: Vec<RgbaImage>,
     pub ms: u64,
 }
 
-pub fn decode(dir: &Path, name: &str, edge: u32) -> Result<Clip> {
-    let light = Reader::open(&dir.join(format!("{name}-light.mp4")))?;
-    let dark = Reader::open(&dir.join(format!("{name}-dark.mp4")))?;
+// Flood-fill pure black background from the image edges and soften/defringe the 2px rim.
+// Used for `call_idle`, whose light and dark variants are independently animated.
+fn matte_dark_bg(img: &mut RgbaImage) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let mut bg = vec![false; w * h];
+    let mut queue = VecDeque::new();
+
+    let is_black = |img: &RgbaImage, x: usize, y: usize| -> bool {
+        let [r, g, b, _] = img.get_pixel(x as u32, y as u32).0;
+        r.max(g).max(b) <= 18
+    };
+
+    for x in 0..w {
+        for y in [0, h - 1] {
+            if is_black(img, x, y) && !bg[y * w + x] {
+                bg[y * w + x] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in 0..h {
+        for x in [0, w - 1] {
+            if is_black(img, x, y) && !bg[y * w + x] {
+                bg[y * w + x] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        let neighbors = [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ];
+        for (nx, ny) in neighbors {
+            if nx < w && ny < h && !bg[ny * w + nx] && is_black(img, nx, ny) {
+                bg[ny * w + nx] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+
+    // Distance from background (0 = bg, 1..=2 = rim, 3 = solid interior).
+    let mut dist = vec![3u8; w * h];
+    for i in 0..w * h {
+        if bg[i] {
+            dist[i] = 0;
+        }
+    }
+    for pass in 1..=2u8 {
+        let prev = pass - 1;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                if dist[idx] <= prev {
+                    continue;
+                }
+                let touches = (x > 0 && dist[idx - 1] == prev)
+                    || (x + 1 < w && dist[idx + 1] == prev)
+                    || (y > 0 && dist[idx - w] == prev)
+                    || (y + 1 < h && dist[idx + w] == prev);
+                if touches {
+                    dist[idx] = pass;
+                }
+            }
+        }
+    }
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let d = dist[idx];
+            let p = img.get_pixel_mut(x as u32, y as u32);
+            if d == 0 {
+                p.0 = [0, 0, 0, 0];
+            } else if d <= 2 {
+                let peak = p.0[0].max(p.0[1]).max(p.0[2]) as i32;
+                let ramp = if d == 1 { 64 } else { 42 };
+                let a = ((peak - 12) * 255 / ramp).clamp(0, 255);
+                if a < 10 {
+                    p.0 = [0, 0, 0, 0];
+                } else {
+                    let denom = a.max(72);
+                    for i in 0..3 {
+                        p.0[i] = ((p.0[i] as i32 * 255 + denom / 2) / denom).min(255) as u8;
+                    }
+                    p.0[3] = a as u8;
+                }
+            } else {
+                p.0[3] = 255;
+            }
+        }
+    }
+}
+
+fn measure_bounds_dark(dark_path: &Path) -> Result<(u32, u32, u32, u32)> {
+    let dark = Reader::open(dark_path)?;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    let mut count = 0usize;
+    while let Some((_, mut d)) = dark.next()? {
+        if count % 4 == 0 {
+            matte_dark_bg(&mut d);
+            for (x, y, p) in d.enumerate_pixels() {
+                if p.0[3] >= 32 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        count += 1;
+        ensure!(count <= 600, "video length");
+    }
+    if min_x <= max_x && min_y <= max_y {
+        let pad_x = ((max_x - min_x + 1) / 32).max(4);
+        let pad_y = ((max_y - min_y + 1) / 32).max(4);
+        let x0 = min_x.saturating_sub(pad_x);
+        let y0 = min_y.saturating_sub(pad_y);
+        let x1 = (max_x + pad_x).min(dark.w - 1);
+        let y1 = (max_y + pad_y).min(dark.h - 1);
+        Ok((x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+    } else {
+        Ok((0, 0, dark.w, dark.h))
+    }
+}
+
+fn decode_dark_only(dark_path: &Path, edge: u32) -> Result<Clip> {
+    let (bx, by, bw, bh) = measure_bounds_dark(dark_path)?;
+    let scale = ((edge as f32 * 0.90) / bh as f32).min((edge as f32 * 0.92) / bw as f32);
+    let rw = ((bw as f32 * scale).round() as u32).clamp(1, edge);
+    let rh = ((bh as f32 * scale).round() as u32).clamp(1, edge);
+    let dst_x = (edge - rw) / 2;
+    let bottom_margin = (edge / 32).max(4);
+    let dst_y = edge.saturating_sub(rh + bottom_margin);
+
+    let dark = Reader::open(dark_path)?;
     let mut frames = Vec::new();
+    let mut first = None;
+    let mut last = 0;
+    while let Some((time, mut d)) = dark.next()? {
+        if first.is_none() {
+            first = Some(time);
+        }
+        matte_dark_bg(&mut d);
+        let cropped = crop_imm(&d, bx, by, bw, bh).to_image();
+        let scaled = resize(&cropped, rw, rh, FilterType::Triangle);
+        let mut canvas = RgbaImage::new(edge, edge);
+        overlay(&mut canvas, &scaled, dst_x as i64, dst_y as i64);
+        frames.push(canvas);
+        last = time;
+        ensure!(frames.len() <= 600, "video length");
+    }
+    ensure!(frames.len() > 1, "empty video");
+    let span = (last - first.unwrap_or(0)).max(1) as u64;
+    let ms = (span / 10000 / (frames.len() - 1) as u64).clamp(10, 160);
+    Ok(Clip { frames, ms })
+}
+
+pub fn decode(dir: &Path, name: &str, edge: u32) -> Result<Clip> {
+    let light_path = dir.join(format!("{name}-light.mp4"));
+    let dark_path = dir.join(format!("{name}-dark.mp4"));
+    if name == "call_idle" {
+        return decode_dark_only(&dark_path, edge);
+    }
+
+    let light = Reader::open(&light_path)?;
+    let dark = Reader::open(&dark_path)?;
+    let mut frames = Vec::new();
+    let mut first = None;
     let mut last = 0;
     while let Some((time, mut l)) = light.next()? {
-        let (other, d) = dark.next()?.context("missing dark frame")?;
+        let Some((other, d)) = dark.next()? else {
+            break;
+        };
         ensure!((other - time).abs() < 150000, "video sync");
+        if first.is_none() {
+            first = Some(time);
+        }
         matte(&mut l, &d)?;
         frames.push(resize(&l, edge, edge, FilterType::Triangle));
         last = time;
         ensure!(frames.len() <= 600, "video length");
     }
     ensure!(frames.len() > 1, "empty video");
-    let ms = (last as u64 / 10000 / (frames.len() - 1) as u64).clamp(10, 160);
+    let span = (last - first.unwrap_or(0)).max(1) as u64;
+    let ms = (span / 10000 / (frames.len() - 1) as u64).clamp(10, 160);
     Ok(Clip { frames, ms })
 }

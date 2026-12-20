@@ -3,16 +3,15 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::mpsc::{Receiver, Sender},
+    sync::mpsc::Sender,
     thread,
     time::{Duration, Instant},
 };
 
 pub enum Event {
-    Online(bool),
-    Reply(String, String),
+    Synced,
     Working,
-    Sent(bool),
+    Reply,
 }
 
 fn message(session: &str, event: &Value, seen: &mut VecDeque<(String, String)>) -> Option<Event> {
@@ -39,43 +38,16 @@ fn message(session: &str, event: &Value, seen: &mut VecDeque<(String, String)>) 
     if id.is_empty() || seen.iter().any(|(s, v)| s == session && v == id) {
         return None;
     }
-    let t = &p["transcript"];
-    let mut text = p["display_text"].as_str().or(t.as_str()).map(String::from);
-    if text.is_none() {
-        if let Some(rows) = t["messages"].as_array().or(t.as_array()) {
-            if let Some(row) = rows.iter().find(|r| {
-                r["role"] == "assistant"
-                    && r["id"]
-                        .as_str()
-                        .is_some_and(|s| s.trim_start_matches("assistant-msg-") == id)
-            }) {
-                text = Some(
-                    row["content"]
-                        .as_array()?
-                        .iter()
-                        .filter(|b| b["type"] == "text")
-                        .filter_map(|b| b["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
-            }
-        }
-    }
-    let text = text.as_deref().or(p["content"].as_str())?.trim();
-    if text.is_empty() {
-        return None;
-    }
     if seen.len() == 256 {
         seen.pop_front();
     }
     seen.push_back((session.into(), id.into()));
-    Some(Event::Reply(session.into(), text.replace('\0', "")))
+    Some(Event::Reply)
 }
 
 fn listen(
     c: &mut Client,
     tx: &Sender<Event>,
-    input: &Receiver<(String, String)>,
     seen: &mut VecDeque<(String, String)>,
 ) -> Result<()> {
     let first = c.subscribe()?;
@@ -93,31 +65,14 @@ fn listen(
             streams.insert(id, (session.into(), Vec::new()));
         }
     }
-    let mut pending = None;
     let mut heartbeat = Instant::now();
     let start = Instant::now();
-    tx.send(Event::Online(true))?;
     loop {
-        if pending.is_none() {
-            if let Ok((session, text)) = input.try_recv() {
-                let mut body = json!({"message":text,"device_id":c.node,"output_modality":"text"});
-                if !session.is_empty() {
-                    body["session_id"] = session.into();
-                }
-                pending = Some((
-                    c.send("/chat/stream", Some(serde_json::to_vec(&body)?))?,
-                    Instant::now(),
-                ));
-            }
-        }
         if heartbeat.elapsed().as_secs() >= 20 {
             c.ping()?;
             heartbeat = Instant::now();
         }
-        if pending.is_some_and(|(_, time)| time.elapsed().as_secs() > 60) {
-            bail!("送信タイムアウト")
-        }
-        if start.elapsed().as_secs() > 3600 && pending.is_none() {
+        if start.elapsed().as_secs() > 3600 {
             return Ok(());
         }
         let frame = if let Some(f) = next.take() {
@@ -134,11 +89,6 @@ fn listen(
             ..
         } = frame;
         let Some((session, buf)) = streams.get_mut(&id) else {
-            if pending.is_some_and(|(k, _)| id == k) {
-                let ok = response.is_some_and(|r| (200..300).contains(&r.status));
-                tx.send(Event::Sent(ok))?;
-                pending = None;
-            }
             continue;
         };
         let (data, end) = if let Some(r) = response {
@@ -159,7 +109,7 @@ fn listen(
             if part.ends_with(b"\n") || end {
                 if let Ok(v) = serde_json::from_slice::<Value>(buf) {
                     if let Some(ev) = message(session, &v, seen) {
-                        tx.send(ev)?
+                        tx.send(ev)?;
                     }
                 }
                 buf.clear();
@@ -171,23 +121,20 @@ fn listen(
     }
 }
 
-pub fn run(tx: Sender<Event>, input: Receiver<(String, String)>) {
+pub fn run(tx: Sender<Event>) {
     let mut seen = VecDeque::new();
     let mut delay = 2;
     loop {
         let started = Instant::now();
         let result = Client::open().and_then(|mut c| {
-            if let Err(e) = avatar::sync(&mut c) {
-                eprintln!("アバター同期失敗: {e}");
+            if avatar::sync(&mut c).is_ok() {
+                let _ = tx.send(Event::Synced);
             }
-            listen(&mut c, &tx, &input, &mut seen)
+            listen(&mut c, &tx, &mut seen)
         });
-        if tx.send(Event::Online(false)).is_err() {
-            break;
-        }
         if result.is_err() {
             if started.elapsed().as_secs() > 60 {
-                delay = 2
+                delay = 2;
             }
             thread::sleep(Duration::from_secs(delay));
             delay = (delay * 2).min(60);

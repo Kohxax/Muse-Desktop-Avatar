@@ -4,7 +4,22 @@ use image::RgbaImage;
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 
-pub const MOTIONS: [&str; 4] = ["idle", "waking", "milestone_level_up", "working"];
+pub const CALL_IDLE: usize = 0;
+pub const WAKING: usize = 1;
+pub const MAKING: usize = 2;
+pub const WORKING: usize = 3;
+pub const IDLE: usize = 4;
+pub const CELEBRATE: usize = 5;
+
+pub const MOTIONS: [&str; 6] = [
+    "call_idle",
+    "waking",
+    "making_something",
+    "working",
+    "idle",
+    "milestone_level_up",
+];
+
 pub fn sync(c: &mut Client) -> Result<PathBuf> {
     let data: Value = serde_json::from_slice(&c.get("/api/gadget/identity")?)?;
     let avatar = &data["result"]["avatar"];
@@ -20,6 +35,8 @@ pub fn sync(c: &mut Client) -> Result<PathBuf> {
         let still = name == "image";
         let variants = if still {
             &avatar["image"]
+        } else if name == "call_idle" {
+            &avatar["call_idle_videos"]
         } else {
             &avatar["video_variants"][name]
         };
@@ -63,6 +80,7 @@ pub fn sync(c: &mut Client) -> Result<PathBuf> {
     }
     Ok(dir)
 }
+
 pub fn current() -> Result<PathBuf> {
     let root = account::directory()?.join("avatars");
     let revision = fs::read_to_string(root.join("current"))?.parse::<u64>()?;

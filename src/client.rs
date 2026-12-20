@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 pub struct Client {
+    #[allow(dead_code)]
     pub node: String,
     ws: Socket,
     cipher: snow::TransportState,

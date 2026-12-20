@@ -1,12 +1,12 @@
 use crate::{
-    avatar,
+    avatar::{self, CALL_IDLE, CELEBRATE, IDLE, MAKING, MOTIONS, WAKING, WORKING},
     chat::{self, Event},
     render::*,
     video::{self, Clip},
 };
 use anyhow::{Result, ensure};
+use image::RgbaImage;
 use std::{
-    collections::{HashMap, VecDeque},
     path::PathBuf,
     ptr::{null, null_mut},
     sync::mpsc,
@@ -14,27 +14,24 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{Media::MediaFoundation::*, System::WinRT::*};
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETLIMITTEXT, ODS_SELECTED, ODS_DISABLED};
 use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, SystemInformation::*},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
 };
 
 const TRAY: u32 = WM_APP + 1;
-const ACTION: u32 = WM_APP + 2;
-const MENU: u32 = WM_APP + 3;
-const SHOW: u32 = WM_APP + 4;
-const REPLY: u32 = WM_APP + 5;
-const APPLY: u32 = WM_APP + 6;
-const RESET: u32 = WM_APP + 7;
-const EXIT: u32 = WM_APP + 8;
-const TOGGLE_TOPMOST: u32 = WM_APP + 9;
-const EDIT_CLASS: windows_sys::core::PCWSTR = w!("MuseDesktopChat");
+const MENU: u32 = WM_APP + 2;
+const SHOW: u32 = WM_APP + 3;
+const RESET: u32 = WM_APP + 4;
+const EXIT: u32 = WM_APP + 5;
+const TOGGLE_TOPMOST: u32 = WM_APP + 6;
+const TOGGLE_AUTONOMY: u32 = WM_APP + 7;
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -66,96 +63,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
     }
 }
-const CREAM: u32 = 0x00ebf7ff;
-const INK: u32 = 0x00324058;
-const PAPER: u32 = 0x00ffffff;
 
-unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_CLOSE => {
-                ShowWindow(hwnd, SW_HIDE);
-                0
-            }
-            WM_LBUTTONDOWN => DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as _, lp),
-            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-                let dc = wp as HDC;
-                let color = if GetDlgCtrlID(lp as HWND) == 4 { CREAM } else { PAPER };
-                SetTextColor(dc, INK);
-                SetBkColor(dc, color);
-                SetDCBrushColor(dc, color);
-                GetStockObject(DC_BRUSH) as _
-            }
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(hwnd, &mut ps);
-                let brush = GetStockObject(DC_BRUSH);
-                let old = SelectObject(dc, brush);
-                let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                SetDCBrushColor(dc, CREAM);
-                FillRect(dc, &ps.rcPaint, brush);
-                SetDCBrushColor(dc, PAPER);
-                RoundRect(dc, 14, 50, 406, 204, 32, 32);
-                RoundRect(dc, 14, 216, 316, 258, 42, 42);
-                // Jolly's hood, eyes and cheeks.
-                SetDCBrushColor(dc, 0x00a1d9ff);
-                Ellipse(dc, 17, 8, 53, 44);
-                SetDCBrushColor(dc, CREAM);
-                Ellipse(dc, 20, 14, 50, 41);
-                SetDCBrushColor(dc, INK);
-                Ellipse(dc, 28, 23, 32, 29);
-                Ellipse(dc, 38, 23, 42, 29);
-                SetDCBrushColor(dc, 0x009fa5ff);
-                Ellipse(dc, 23, 29, 30, 33);
-                Ellipse(dc, 40, 29, 47, 33);
-                SelectObject(dc, pen);
-                SelectObject(dc, old);
-                EndPaint(hwnd, &ps);
-                0
-            }
-            WM_DRAWITEM => {
-                let item = &*(lp as *const DRAWITEMSTRUCT);
-                let dc = item.hDC;
-                let mut r = item.rcItem;
-                let close = item.CtlID == 5;
-                let color = if item.itemState & ODS_DISABLED != 0 {
-                    0x00d3dceb
-                } else if item.itemState & ODS_SELECTED != 0 {
-                    0x00828bf1
-                } else if close {
-                    CREAM
-                } else {
-                    0x00a6afff
-                };
-                let brush = GetStockObject(DC_BRUSH);
-                let old = SelectObject(dc, brush);
-                let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                SetDCBrushColor(dc, CREAM);
-                FillRect(dc, &r, brush);
-                SetDCBrushColor(dc, color);
-                RoundRect(dc, 0, 0, r.right, r.bottom, r.bottom, r.bottom);
-                let font = SelectObject(dc, SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT);
-                SetBkMode(dc, TRANSPARENT as _);
-                SetTextColor(dc, INK);
-                DrawTextW(dc, if close { w!("×") } else { w!("送信") }, -1, &mut r,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(dc, font);
-                SelectObject(dc, pen);
-                SelectObject(dc, old);
-                1
-            }
-            WM_COMMAND if wp & 65535 == 5 => {
-                ShowWindow(hwnd, SW_HIDE);
-                0
-            }
-            WM_COMMAND if wp & 65535 == 1 => {
-                PostMessageW(GetWindow(hwnd, GW_OWNER), APPLY, 0, 0);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
-        }
-    }
-}
 fn screen(p: POINT) -> RECT {
     unsafe {
         let mut info = MONITORINFO {
@@ -166,23 +74,27 @@ fn screen(p: POINT) -> RECT {
         info.rcWork
     }
 }
+
 fn home() -> POINT {
     let area = screen(POINT::default());
     POINT {
-        x: area.right - WIDTH - 12,
-        y: area.bottom - HEIGHT,
+        x: area.right - WIDTH - 8,
+        y: area.bottom - HEIGHT + BOTTOM_PAD,
     }
 }
+
 fn constrain(p: POINT) -> POINT {
     let area = screen(POINT {
         x: p.x + WIDTH / 2,
         y: p.y + HEIGHT - EDGE / 2,
     });
+    let max_y = (area.bottom - HEIGHT + BOTTOM_PAD).max(area.top);
     POINT {
         x: p.x.clamp(area.left, (area.right - WIDTH).max(area.left)),
-        y: p.y.clamp(area.top, (area.bottom - HEIGHT).max(area.top)),
+        y: p.y.clamp(area.top, max_y),
     }
 }
+
 fn cursor() -> POINT {
     unsafe {
         let mut p = POINT::default();
@@ -190,12 +102,37 @@ fn cursor() -> POINT {
         p
     }
 }
+
+fn user_idle_secs() -> f32 {
+    unsafe {
+        let mut info = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut info) != 0 {
+            let now = GetTickCount();
+            now.wrapping_sub(info.dwTime) as f32 / 1000.0
+        } else {
+            0.0
+        }
+    }
+}
+
+fn local_hour() -> u16 {
+    unsafe {
+        let mut st = SYSTEMTIME::default();
+        GetLocalTime(&mut st);
+        st.wHour
+    }
+}
+
 fn position_file() -> Option<PathBuf> {
     crate::account::directory()
         .ok()
         .map(|p| p.join("position.txt"))
 }
-fn position() -> Option<POINT> {
+
+fn load_position() -> Option<POINT> {
     let s = std::fs::read_to_string(position_file()?).ok()?;
     let (x, y) = s.split_once(',')?;
     Some(constrain(POINT {
@@ -203,30 +140,33 @@ fn position() -> Option<POINT> {
         y: y.parse().ok()?,
     }))
 }
-fn context(hwnd: HWND, visible: bool, online: bool, topmost: bool) {
+
+fn save_position(p: POINT) {
+    if let Some(file) = position_file() {
+        let _ = std::fs::write(file, format!("{},{}", p.x, p.y));
+    }
+}
+
+fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(
             menu,
             MF_STRING,
             SHOW as _,
-            if visible {
-                w!("非表示")
-            } else {
-                w!("表示")
-            },
-        );
-        AppendMenuW(
-            menu,
-            if online { MF_STRING } else { MF_GRAYED },
-            REPLY as _,
-            w!("メッセージを送る…"),
+            if visible { w!("非表示") } else { w!("表示") },
         );
         AppendMenuW(
             menu,
             MF_STRING | if topmost { MF_CHECKED } else { MF_UNCHECKED },
             TOGGLE_TOPMOST as _,
             w!("最前面に固定"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if autonomy { MF_CHECKED } else { MF_UNCHECKED },
+            TOGGLE_AUTONOMY as _,
+            w!("気ままに動く"),
         );
         AppendMenuW(menu, MF_STRING, RESET as _, w!("右下に戻す"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -248,111 +188,103 @@ fn context(hwnd: HWND, visible: bool, online: bool, topmost: bool) {
         }
     }
 }
-struct Editor {
-    hwnd: HWND,
-    input: HWND,
-    send: HWND,
-    history: HWND,
-    title: HWND,
-    font: HFONT,
-}
-impl Editor {
-    fn create(owner: HWND, instance: HINSTANCE) -> Self {
-        unsafe {
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                EDIT_CLASS,
-                w!("Muse"),
-                WS_POPUP | WS_CLIPCHILDREN,
-                0,
-                0,
-                420,
-                272,
-                owner,
-                null_mut(),
-                instance,
-                null(),
-            );
-            SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, 421, 273, 44, 44), 0);
-            let font = CreateFontW(-17, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Yu Gothic UI"));
-            let control = |class, style, x, y, width, height, id: usize, label| {
-                let h = CreateWindowExW(
-                    0,
-                    class,
-                    label,
-                    WS_CHILD | WS_VISIBLE | style,
-                    x,
-                    y,
-                    width,
-                    height,
-                    hwnd,
-                    id as HMENU,
-                    instance,
-                    null(),
-                );
-                SendMessageW(h, WM_SETFONT, font as _, 1);
-                h
-            };
-            let title = control(w!("STATIC"), 0x4080 /* SS_ENDELLIPSIS | SS_NOPREFIX */, 64, 14, 300, 26, 4, w!("Muse"));
-            let button = BS_OWNERDRAW as u32 | WS_TABSTOP;
-            control(w!("BUTTON"), button, 370, 8, 34, 34, 5, w!("閉じる"));
-            let history = control(
-                w!("EDIT"), ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL,
-                30, 64, 362, 126, 3, w!(""),
-            );
-            let input = control(
-                w!("EDIT"), ES_AUTOHSCROLL as u32 | WS_TABSTOP,
-                30, 226, 270, 24, 2, w!(""),
-            );
-            SendMessageW(input, EM_SETLIMITTEXT, 4096, 0);
-            SendMessageW(input, EM_SETCUEBANNER, 1, w!("メッセージを書く") as _);
-            let send = control(w!("BUTTON"), button, 326, 216, 80, 42, 1, w!("送信"));
-            Self {
-                title,
-                font,
-                hwnd,
-                input,
-                send,
-                history,
-            }
-        }
+
+struct Rng(u64);
+impl Rng {
+    fn new() -> Self {
+        let seed = unsafe { GetTickCount() as u64 } ^ 0x9e37_79b9_7f4a_7c15;
+        Self(seed.max(1))
     }
-    fn show(&self, p: POINT) {
-        unsafe {
-            let area = screen(POINT {
-                x: p.x + WIDTH / 2,
-                y: p.y + HEIGHT / 2,
-            });
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOP,
-                (p.x - 50).clamp(area.left, (area.right - 420).max(area.left)),
-                (p.y + TOP - 280).max(area.top),
-                0,
-                0,
-                SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-            SetForegroundWindow(self.hwnd);
-            SetFocus(self.input);
-        }
+    fn next_u32(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        (x >> 32) as u32
     }
-    fn text(&self) -> String {
-        unsafe {
-            let mut text = [0u16; 4097];
-            let n = GetWindowTextW(self.input, text.as_mut_ptr(), 4097);
-            String::from_utf16_lossy(&text[..n as usize]).trim().into()
-        }
+    fn f32(&mut self) -> f32 {
+        (self.next_u32() as f32) / (u32::MAX as f32)
+    }
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.f32()
     }
 }
 
-fn load(dir: PathBuf, out: mpsc::Sender<(PathBuf, usize, Clip)>) {
+struct Spring {
+    val: f32,
+    vel: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+}
+
+impl Spring {
+    fn new(val: f32, stiffness: f32, damping: f32) -> Self {
+        Self {
+            val,
+            vel: 0.0,
+            target: val,
+            stiffness,
+            damping,
+        }
+    }
+    fn step(&mut self, dt: f32) {
+        let force = (self.target - self.val) * self.stiffness - self.vel * self.damping;
+        self.vel += force * dt;
+        self.val += self.vel * dt;
+    }
+    fn settled(&self) -> bool {
+        (self.val - self.target).abs() < 0.002 && self.vel.abs() < 0.01
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Life {
+    Greeting,
+    Idle,
+    Stroll { target_x: f32, dir: f32 },
+    Playing,
+    WorkingAlong,
+    Peek,
+    Dozing,
+    WorkingRemote,
+    NoticeReply,
+    ReactPet,
+    ReactCelebrate,
+    ReactPoke,
+}
+
+impl Life {
+    fn motion(self) -> usize {
+        match self {
+            Life::Greeting | Life::NoticeReply | Life::ReactPet => WAKING,
+            Life::Idle | Life::Stroll { .. } | Life::Dozing => CALL_IDLE,
+            Life::Playing => MAKING,
+            Life::WorkingAlong | Life::WorkingRemote => WORKING,
+            Life::Peek | Life::ReactPoke => IDLE,
+            Life::ReactCelebrate => CELEBRATE,
+        }
+    }
+    fn has_ground_shadow(self) -> bool {
+        matches!(
+            self.motion(),
+            CALL_IDLE | WAKING | MAKING
+        )
+    }
+}
+
+fn load_clips(dir: PathBuf, indices: Vec<usize>, out: mpsc::Sender<(PathBuf, usize, Clip)>) {
+    if indices.is_empty() {
+        return;
+    }
     thread::spawn(move || unsafe {
         if RoInitialize(RO_INIT_MULTITHREADED).is_err() {
             return;
         }
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() {
-            for i in [1, 0, 2, 3] {
-                if let Ok(clip) = video::decode(&dir, avatar::MOTIONS[i], EDGE as u32) {
+            for i in indices {
+                if let Ok(clip) = video::decode(&dir, MOTIONS[i], EDGE as u32) {
                     if out.send((dir.clone(), i, clip)).is_err() {
                         break;
                     }
@@ -361,6 +293,81 @@ fn load(dir: PathBuf, out: mpsc::Sender<(PathBuf, usize, Clip)>) {
             let _ = MFShutdown();
         }
         RoUninitialize();
+    });
+}
+
+fn resolve_frame<'a>(
+    clips: &'a [Option<Clip>; MOTIONS.len()],
+    still: &'a RgbaImage,
+    motion: usize,
+    elapsed_ms: u64,
+    ping_pong: bool,
+) -> (&'a RgbaImage, usize) {
+    let (actual_motion, clip) = if let Some(c) = clips[motion].as_ref() {
+        (motion, Some(c))
+    } else if let Some(c) = clips[CALL_IDLE].as_ref() {
+        (CALL_IDLE, Some(c))
+    } else if let Some(c) = clips[IDLE].as_ref() {
+        (IDLE, Some(c))
+    } else if let Some(c) = clips[WAKING].as_ref() {
+        (WAKING, Some(c))
+    } else {
+        (motion, None)
+    };
+    let Some(c) = clip else {
+        return (still, actual_motion * 10000);
+    };
+    let effective_ms = if ping_pong {
+        // Wave hands gently back and forth using the opening of `waking`.
+        let phase = elapsed_ms % 1100;
+        phase.min(1100 - phase)
+    } else {
+        elapsed_ms
+    };
+    let idx = (effective_ms / c.ms) as usize % c.frames.len();
+    (&c.frames[idx], actual_motion * 10000 + idx)
+}
+
+fn spawn_particle(particles: &mut Vec<Particle>, kind: ParticleKind, x: f32, y: f32, rng: &mut Rng) {
+    if particles.len() >= 18 {
+        particles.remove(0);
+    }
+    let (vx, vy, size, life) = match kind {
+        ParticleKind::Heart => (
+            rng.range(-14.0, 14.0),
+            rng.range(-38.0, -24.0),
+            rng.range(8.0, 12.0),
+            rng.range(1.1, 1.6),
+        ),
+        ParticleKind::Sparkle => (
+            rng.range(-24.0, 24.0),
+            rng.range(-34.0, -16.0),
+            rng.range(6.5, 10.5),
+            rng.range(0.75, 1.2),
+        ),
+        ParticleKind::Note => (
+            rng.range(-12.0, 18.0),
+            rng.range(-36.0, -22.0),
+            rng.range(8.5, 11.0),
+            rng.range(1.2, 1.7),
+        ),
+        ParticleKind::SleepZ => (
+            rng.range(6.0, 14.0),
+            rng.range(-20.0, -14.0),
+            rng.range(8.0, 11.5),
+            rng.range(2.0, 2.6),
+        ),
+    };
+    particles.push(Particle {
+        kind,
+        x,
+        y,
+        vx,
+        vy,
+        size,
+        age: 0.0,
+        life,
+        phase: rng.f32(),
     });
 }
 
@@ -382,13 +389,6 @@ pub fn run() -> Result<()> {
             ..Default::default()
         };
         RegisterClassW(&class);
-        RegisterClassW(&WNDCLASSW {
-            lpszClassName: EDIT_CLASS,
-            lpfnWndProc: Some(editor_proc),
-            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-
-            ..class
-        });
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             name,
@@ -404,7 +404,7 @@ pub fn run() -> Result<()> {
             null(),
         );
         ensure!(!hwnd.is_null(), "ウィンドウ作成失敗");
-        let editor = Editor::create(hwnd, instance);
+
         let mut dir =
             avatar::current().or_else(|_| avatar::sync(&mut crate::client::Client::open()?))?;
         let mut still = image::open(dir.join("still.png"))?
@@ -415,9 +415,12 @@ pub fn run() -> Result<()> {
             )
             .to_rgba8();
         let surface = Surface::new()?;
-        let mut pos = position().unwrap_or_else(home);
-        surface.paint(hwnd, pos, &still, 0, 0)?;
+        let mut pos = load_position().unwrap_or_else(home);
+        let mut anchor = pos;
+        let mut walk_x = pos.x as f32;
+        surface.paint(hwnd, pos, &still, None, Pose::default(), &[])?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
         let mut tray = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as _,
             hWnd: hwnd,
@@ -430,152 +433,538 @@ pub fn run() -> Result<()> {
         let tip = wide("Muse Desktop");
         tray.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(NIM_ADD, &tray);
+
         let (media, frames) = mpsc::channel();
-        let mut clips: [Option<Clip>; 4] = Default::default();
-        load(dir.clone(), media.clone());
+        let mut clips: [Option<Clip>; MOTIONS.len()] = Default::default();
+        let load_order = vec![WAKING, CALL_IDLE, MAKING, WORKING, IDLE, CELEBRATE];
+        load_clips(dir.clone(), load_order.clone(), media.clone());
+
         let (tx, events) = mpsc::channel();
-        let (input, rx) = mpsc::channel();
-        thread::spawn(move || chat::run(tx, rx));
-        let mut online = false;
+        thread::spawn(move || chat::run(tx));
+
+        let mut rng = Rng::new();
         let mut topmost = false;
-        let mut sending = false;
-        let mut drag: Option<(POINT, POINT, bool)> = None;
-        let mut motion = 0;
-        let mut began = Instant::now();
-        let mut unread = VecDeque::new();
-        let mut session = String::new();
-        let mut drafts = HashMap::new();
-        let mut main_message = String::new();
+        let mut autonomy = true;
         let mut visible = true;
         let mut dirty = true;
-        let mut previous = 0;
-        let mut stroked = 0;
+        let mut drag: Option<(POINT, POINT, POINT, bool)> = None;
+
+        let mut life = Life::Greeting;
+        let mut state_began = Instant::now();
+        let mut state_duration = 4.2f32;
+        let mut transition: Option<(RgbaImage, Instant)> = None;
+        let mut last_drawn: RgbaImage = still.clone();
+        let mut prev_stamp = usize::MAX;
+
+        // Soft spring physics for pet / poke / lift / bounce feel.
+        let mut scale_y = Spring::new(1.0, 190.0, 14.0);
+        let mut tilt = Spring::new(0.0, 115.0, 10.5);
+        let mut offset_y = Spring::new(0.0, 200.0, 15.0);
+
+        let mut particles: Vec<Particle> = Vec::new();
+        let mut ambient_timer = Instant::now();
+        let mut last_tick = Instant::now();
+
+        // Petting & poking tracking (no numeric "affection" system, just short-term touch feel).
         let mut last_hover = cursor();
         let mut hover_time = Instant::now();
-        SetTimer(hwnd, 1, 21, None);
+        let mut pet_charge = 0.0f32;
+        let mut pet_deep = 0.0f32;
+        let mut pet_spark = 0.0f32;
+        let mut last_pet_input = Instant::now() - Duration::from_secs(10);
+        let mut poke_streak = 0u32;
+        let mut last_poke = Instant::now() - Duration::from_secs(10);
+
+        let switch_life = |life: &mut Life,
+                           new_life: Life,
+                           duration: f32,
+                           state_began: &mut Instant,
+                           state_duration: &mut f32,
+                           transition: &mut Option<(RgbaImage, Instant)>,
+                           last_drawn: &RgbaImage,
+                           dirty: &mut bool| {
+            if life.motion() != new_life.motion() {
+                *transition = Some((last_drawn.clone(), Instant::now()));
+            }
+            *life = new_life;
+            *state_began = Instant::now();
+            *state_duration = duration;
+            *dirty = true;
+        };
+
+        SetTimer(hwnd, 1, 16, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            let mut action = msg.message;
-            if msg.hwnd == editor.input && action == WM_KEYDOWN && msg.wParam == VK_RETURN as usize
-            {
-                action = APPLY
-            } else if msg.hwnd != hwnd {
+            if msg.hwnd != hwnd {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
                 continue;
             }
-            match action {
+            match msg.message {
                 WM_TIMER => {
+                    let now = Instant::now();
+                    let dt = (now - last_tick).as_secs_f32().clamp(0.004, 0.05);
+                    last_tick = now;
+
+                    // 1. Handle background events (avatar sync & presence).
                     while let Ok(event) = events.try_recv() {
                         match event {
-                            Event::Online(value) => {
-                                online = value;
-                                if !online && sending {
-                                    sending = false;
-                                    EnableWindow(editor.input, 1);
-                                    SetWindowTextW(
-                                        editor.title,
-                                        w!("Muse — 送信結果を確認できません"),
-                                    );
+                            Event::Synced => {
+                                if let Ok(new_dir) = avatar::current() {
+                                    if new_dir != dir {
+                                        if let Ok(im) = image::open(new_dir.join("still.png")) {
+                                            dir = new_dir;
+                                            still = im
+                                                .resize_exact(
+                                                    EDGE as u32,
+                                                    EDGE as u32,
+                                                    image::imageops::FilterType::Lanczos3,
+                                                )
+                                                .to_rgba8();
+                                            clips = Default::default();
+                                            load_clips(dir.clone(), load_order.clone(), media.clone());
+                                            dirty = true;
+                                            let old_icon = tray.hIcon;
+                                            tray.hIcon = surface.icon(&still);
+                                            Shell_NotifyIconW(NIM_MODIFY, &tray);
+                                            DestroyIcon(old_icon);
+                                        }
+                                    } else {
+                                        // Same revision, load any newly synced variants (e.g. call_idle, making_something).
+                                        let missing: Vec<usize> = load_order
+                                            .iter()
+                                            .copied()
+                                            .filter(|&i| clips[i].is_none())
+                                            .collect();
+                                        load_clips(dir.clone(), missing, media.clone());
+                                    }
                                 }
-                                if online
-                                    && let Ok(new_dir) = avatar::current()
-                                    && new_dir != dir
-                                    && let Ok(im) = image::open(new_dir.join("still.png"))
-                                {
-                                    dir = new_dir;
-                                    still = im
-                                        .resize_exact(
-                                            EDGE as u32,
-                                            EDGE as u32,
-                                            image::imageops::FilterType::Lanczos3,
-                                        )
-                                        .to_rgba8();
-                                    clips = Default::default();
-                                    load(dir.clone(), media.clone());
-                                    dirty = true;
-                                    let old_icon = tray.hIcon;
-                                    tray.hIcon = surface.icon(&still);
-                                    Shell_NotifyIconW(NIM_MODIFY, &tray);
-                                    DestroyIcon(old_icon);
-                                }
-                            }
-                            Event::Sent(ok) => {
-                                sending = false;
-                                EnableWindow(editor.input, 1);
-                                if ok {
-                                    SetWindowTextW(editor.input, w!(""));
-                                    SetWindowTextW(editor.title, w!("Muse"));
-                                    ShowWindow(editor.hwnd, SW_HIDE);
-                                    motion = 3;
-                                    began = Instant::now();
-                                } else {
-                                    SetWindowTextW(editor.title, w!("Muse — 送信できませんでした"));
-                                }
-                            }
-                            Event::Reply(source, text) => {
-                                unread.push_back((source, text));
-                                motion = 1;
-                                began = Instant::now();
-                                dirty = true;
                             }
                             Event::Working => {
-                                motion = 3;
-                                began = Instant::now();
+                                switch_life(
+                                    &mut life,
+                                    Life::WorkingRemote,
+                                    35.0,
+                                    &mut state_began,
+                                    &mut state_duration,
+                                    &mut transition,
+                                    &last_drawn,
+                                    &mut dirty,
+                                );
+                            }
+                            Event::Reply => {
+                                switch_life(
+                                    &mut life,
+                                    Life::NoticeReply,
+                                    5.2,
+                                    &mut state_began,
+                                    &mut state_duration,
+                                    &mut transition,
+                                    &last_drawn,
+                                    &mut dirty,
+                                );
+                                offset_y.vel -= 70.0;
+                                scale_y.vel += 2.0;
+                                spawn_particle(
+                                    &mut particles,
+                                    ParticleKind::Note,
+                                    WIDTH as f32 * 0.5 + 34.0,
+                                    TOP as f32 + 12.0,
+                                    &mut rng,
+                                );
+                                spawn_particle(
+                                    &mut particles,
+                                    ParticleKind::Sparkle,
+                                    WIDTH as f32 * 0.5 - 32.0,
+                                    TOP as f32 + 18.0,
+                                    &mut rng,
+                                );
                             }
                         }
-                        EnableWindow(editor.send, (online && !sending) as i32);
                     }
+
+                    // 2. Receive decoded clips.
                     while let Ok((owner, i, clip)) = frames.try_recv() {
                         if owner != dir {
                             continue;
                         }
                         clips[i] = Some(clip);
                         dirty = true;
-                        if i == 1 && motion == 0 && clips[0].is_none() {
-                            motion = 1;
-                            began = Instant::now();
-                        }
                     }
+
                     if !visible {
                         continue;
                     }
-                    let elapsed = began.elapsed().as_millis() as u64;
-                    if motion != 0 && elapsed > if motion == 3 { 30000 } else { 5040 } {
-                        motion = 0;
-                        began = Instant::now();
-                        dirty = true;
+
+                    // 3. Decay short-term touch charge when not actively petting.
+                    let pet_recent = last_pet_input.elapsed() < Duration::from_millis(260);
+                    if !pet_recent {
+                        pet_charge = (pet_charge - dt * 160.0).max(0.0);
+                        pet_deep = (pet_deep - dt * 90.0).max(0.0);
                     }
-                    let clip = clips[motion].as_ref().or(clips[0].as_ref());
-                    let index = clip.map_or(0, |v| (elapsed / v.ms) as usize % v.frames.len());
-                    let stamp = motion * 1000 + index;
-                    if !dirty && previous == stamp && unread.is_empty() {
+
+                    // 4. Autonomous life state machine.
+                    let is_dragging = drag.as_ref().is_some_and(|d| d.3);
+                    let state_secs = state_began.elapsed().as_secs_f32();
+                    if !is_dragging {
+                        match life {
+                            Life::Idle => {
+                                if autonomy && state_secs >= state_duration {
+                                    let idle_s = user_idle_secs();
+                                    let hour = local_hour();
+                                    let late_night = !(6..23).contains(&hour);
+                                    let next = if idle_s > 180.0 {
+                                        (Life::Dozing, rng.range(45.0, 90.0))
+                                    } else if idle_s < 30.0 {
+                                        let r = rng.f32();
+                                        if r < 0.30 && clips[WORKING].is_some() {
+                                            (Life::WorkingAlong, rng.range(20.0, 36.0))
+                                        } else if r < 0.58 && clips[MAKING].is_some() {
+                                            (Life::Playing, rng.range(10.0, 16.0))
+                                        } else if r < 0.84 {
+                                            let area = screen(pos);
+                                            let min_x = (anchor.x - 90).max(area.left) as f32;
+                                            let max_x =
+                                                (anchor.x + 90).min((area.right - WIDTH).max(area.left)) as f32;
+                                            let mut target = rng.range(min_x, max_x);
+                                            if (target - walk_x).abs() < 28.0 {
+                                                target = if walk_x > anchor.x as f32 {
+                                                    min_x
+                                                } else {
+                                                    max_x
+                                                };
+                                            }
+                                            let dir_sign = if target >= walk_x { 1.0 } else { -1.0 };
+                                            (
+                                                Life::Stroll {
+                                                    target_x: target,
+                                                    dir: dir_sign,
+                                                },
+                                                6.0,
+                                            )
+                                        } else {
+                                            (Life::Peek, 4.8)
+                                        }
+                                    } else {
+                                        let r = rng.f32();
+                                        let doze_p = if late_night { 0.45 } else { 0.16 };
+                                        if r < doze_p {
+                                            (Life::Dozing, rng.range(30.0, 60.0))
+                                        } else if r < doze_p + 0.36 && clips[MAKING].is_some() {
+                                            (Life::Playing, rng.range(10.0, 15.0))
+                                        } else if r < doze_p + 0.68 {
+                                            let area = screen(pos);
+                                            let min_x = (anchor.x - 85).max(area.left) as f32;
+                                            let max_x =
+                                                (anchor.x + 85).min((area.right - WIDTH).max(area.left)) as f32;
+                                            let target = rng.range(min_x, max_x);
+                                            let dir_sign = if target >= walk_x { 1.0 } else { -1.0 };
+                                            (
+                                                Life::Stroll {
+                                                    target_x: target,
+                                                    dir: dir_sign,
+                                                },
+                                                6.0,
+                                            )
+                                        } else {
+                                            (Life::Peek, 4.8)
+                                        }
+                                    };
+                                    switch_life(
+                                        &mut life,
+                                        next.0,
+                                        next.1,
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
+                            }
+                            Life::Stroll { target_x, dir } => {
+                                let step = 36.0 * dt;
+                                let diff = target_x - walk_x;
+                                if diff.abs() <= step || state_secs >= state_duration || !autonomy {
+                                    walk_x = target_x;
+                                    pos.x = walk_x.round() as i32;
+                                    SetWindowPos(
+                                        hwnd,
+                                        HWND_TOP,
+                                        pos.x,
+                                        pos.y,
+                                        0,
+                                        0,
+                                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                    );
+                                    switch_life(
+                                        &mut life,
+                                        Life::Idle,
+                                        rng.range(14.0, 28.0),
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                } else {
+                                    walk_x += dir * step;
+                                    let nx = walk_x.round() as i32;
+                                    if nx != pos.x {
+                                        pos.x = nx;
+                                        SetWindowPos(
+                                            hwnd,
+                                            HWND_TOP,
+                                            pos.x,
+                                            pos.y,
+                                            0,
+                                            0,
+                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                        );
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                            Life::WorkingAlong => {
+                                if state_secs >= state_duration || user_idle_secs() > 45.0 || !autonomy {
+                                    switch_life(
+                                        &mut life,
+                                        Life::Idle,
+                                        rng.range(16.0, 30.0),
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
+                            }
+                            Life::Dozing => {
+                                if ambient_timer.elapsed() >= Duration::from_millis(2200) {
+                                    ambient_timer = Instant::now();
+                                    let px = WIDTH as f32 * 0.5 + rng.range(18.0, 34.0);
+                                    spawn_particle(
+                                        &mut particles,
+                                        ParticleKind::SleepZ,
+                                        px,
+                                        TOP as f32 + 24.0,
+                                        &mut rng,
+                                    );
+                                }
+                                if state_secs >= state_duration && user_idle_secs() < 60.0 {
+                                    switch_life(
+                                        &mut life,
+                                        Life::Greeting,
+                                        3.6,
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
+                            }
+                            Life::Playing => {
+                                if ambient_timer.elapsed() >= Duration::from_millis(2400) {
+                                    ambient_timer = Instant::now();
+                                    let px = WIDTH as f32 * 0.5 + rng.range(-36.0, 36.0);
+                                    let py = TOP as f32 + rng.range(34.0, 88.0);
+                                    spawn_particle(
+                                        &mut particles,
+                                        ParticleKind::Sparkle,
+                                        px,
+                                        py,
+                                        &mut rng,
+                                    );
+                                }
+                                if state_secs >= state_duration || !autonomy {
+                                    switch_life(
+                                        &mut life,
+                                        Life::Idle,
+                                        rng.range(14.0, 26.0),
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
+                            }
+                            Life::NoticeReply => {
+                                if ambient_timer.elapsed() >= Duration::from_millis(1200) {
+                                    ambient_timer = Instant::now();
+                                    let px = WIDTH as f32 * 0.5 + rng.range(-36.0, 36.0);
+                                    spawn_particle(
+                                        &mut particles,
+                                        ParticleKind::Note,
+                                        px,
+                                        TOP as f32 + 18.0,
+                                        &mut rng,
+                                    );
+                                }
+                                if state_secs >= state_duration {
+                                    switch_life(
+                                        &mut life,
+                                        Life::Idle,
+                                        rng.range(14.0, 26.0),
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
+                            }
+                            Life::Greeting
+                            | Life::Peek
+                            | Life::WorkingRemote
+                            | Life::ReactPet
+                            | Life::ReactCelebrate
+                            | Life::ReactPoke => {
+                                if state_secs >= state_duration {
+                                    switch_life(
+                                        &mut life,
+                                        Life::Idle,
+                                        rng.range(14.0, 28.0),
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. Update springs and pose targets.
+                    if is_dragging {
+                        scale_y.target = 1.05;
+                        offset_y.target = -8.0;
+                    } else if drag.is_some() {
+                        // Pressed down before dragging
+                        scale_y.target = 0.91;
+                        offset_y.target = 0.0;
+                        tilt.target = 0.0;
+                    } else if pet_recent {
+                        scale_y.target = 0.955;
+                        offset_y.target = 0.0;
+                        tilt.target = 0.0;
+                    } else {
+                        scale_y.target = 1.0;
+                        offset_y.target = 0.0;
+                        tilt.target = 0.0;
+                    }
+
+                    scale_y.step(dt);
+                    tilt.step(dt);
+                    offset_y.step(dt);
+
+                    // Add gentle procedural motion for stroll / dozing.
+                    let mut extra_tilt = 0.0f32;
+                    let mut extra_y = 0.0f32;
+                    match life {
+                        Life::Stroll { dir, .. } => {
+                            let phase = state_secs * 9.5;
+                            extra_y = -phase.sin().abs() * 5.5;
+                            extra_tilt = dir * 0.035 + phase.sin() * 0.04;
+                        }
+                        Life::Dozing => {
+                            extra_tilt = (state_secs * 1.1).sin() * 0.045;
+                            extra_y = ((state_secs * 1.1).cos() * 0.5 + 0.5) * 2.0;
+                        }
+                        _ => {}
+                    }
+
+                    let sy = scale_y.val.clamp(0.76, 1.22);
+                    let sx = (1.0 / sy.sqrt()).clamp(0.84, 1.18);
+                    let pose = Pose {
+                        scale_x: sx,
+                        scale_y: sy,
+                        tilt: (tilt.val + extra_tilt).clamp(-0.28, 0.28),
+                        offset_x: 0.0,
+                        offset_y: (offset_y.val + extra_y).clamp(-26.0, 12.0),
+                        flip_x: false,
+                        shadow: if life.has_ground_shadow() { 1.0 } else { 0.0 },
+                    };
+
+                    // 6. Update particles.
+                    for p in &mut particles {
+                        p.age += dt;
+                        p.x += (p.vx + (p.age * 3.2 + p.phase * 6.28).sin() * 10.0) * dt;
+                        p.y += p.vy * dt;
+                        p.vy *= 1.0 - 0.35 * dt;
+                    }
+                    particles.retain(|p| p.age < p.life);
+
+                    // 7. Resolve video frame & crossfade.
+                    let speed = if life == Life::Dozing { 0.55 } else { 1.0 };
+                    let elapsed_ms = (state_began.elapsed().as_millis() as f32 * speed) as u64;
+                    let ping_pong = life == Life::NoticeReply && elapsed_ms >= 1400;
+                    let (frame, stamp) =
+                        resolve_frame(&clips, &still, life.motion(), elapsed_ms, ping_pong);
+
+                    let blend_t = transition.as_ref().map(|(_, began)| {
+                        (began.elapsed().as_secs_f32() / 0.20).clamp(0.0, 1.0)
+                    });
+                    if blend_t.is_some_and(|t| t >= 1.0) {
+                        transition = None;
+                    }
+
+                    let animating = !particles.is_empty()
+                        || transition.is_some()
+                        || !scale_y.settled()
+                        || !tilt.settled()
+                        || !offset_y.settled()
+                        || !pose.is_identity();
+
+                    if !dirty && !animating && prev_stamp == stamp {
                         continue;
                     }
-                    let image = clip.map_or(&still, |c| &c.frames[index]);
-                    let rise = if !unread.is_empty() {
-                        ((elapsed as f32 / 180.).sin().max(0.) * 9.) as i32
-                    } else {
-                        0
-                    };
-                    surface.paint(hwnd, pos, image, unread.len(), rise)?;
-                    previous = stamp;
+
+                    let prev_ref = transition
+                        .as_ref()
+                        .zip(blend_t)
+                        .map(|((img, _), t)| (img, t));
+                    surface.paint(hwnd, pos, frame, prev_ref, pose, &particles)?;
+                    last_drawn = frame.clone();
+                    prev_stamp = stamp;
                     dirty = false;
                 }
                 WM_LBUTTONDOWN => {
                     SetCapture(hwnd);
-                    drag = Some((cursor(), pos, false));
+                    let p = cursor();
+                    drag = Some((p, pos, p, false));
+                    scale_y.vel -= 1.8;
+                    dirty = true;
                 }
                 WM_MOUSEMOVE => {
                     let p = cursor();
-                    if let Some((start, origin, moved)) = &mut drag {
+                    if let Some((start, origin, prev_p, moved)) = &mut drag {
                         let (dx, dy) = (p.x - start.x, p.y - start.y);
                         if dx.abs() + dy.abs() > 5 || *moved {
-                            *moved = true;
+                            if !*moved {
+                                *moved = true;
+                                if matches!(life, Life::Stroll { .. } | Life::Dozing) {
+                                    switch_life(
+                                        &mut life,
+                                        Life::Idle,
+                                        rng.range(14.0, 26.0),
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
+                            }
+                            let step_x = (p.x - prev_p.x) as f32;
+                            tilt.vel += (-step_x * 0.045).clamp(-1.4, 1.4);
                             pos = constrain(POINT {
                                 x: origin.x + dx,
                                 y: origin.y + dy,
                             });
+                            walk_x = pos.x as f32;
                             SetWindowPos(
                                 hwnd,
                                 HWND_TOP,
@@ -583,20 +972,128 @@ pub fn run() -> Result<()> {
                                 pos.y,
                                 0,
                                 0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                             );
+                            dirty = true;
                         }
+                        *prev_p = p;
                     } else {
-                        let d = (last_hover.x - p.x).abs() + (last_hover.y - p.y).abs();
-                        if hover_time.elapsed() > Duration::from_millis(220) || d > 80 {
-                            stroked = 0
-                        } else {
-                            stroked += d
-                        }
-                        if stroked > 260 && motion == 0 {
-                            motion = 2;
-                            began = Instant::now();
-                            stroked = 0;
+                        let dt_hover = hover_time.elapsed();
+                        let dx = p.x - last_hover.x;
+                        let dy = p.y - last_hover.y;
+                        let dist = ((dx * dx + dy * dy) as f32).sqrt();
+
+                        if dt_hover <= Duration::from_millis(240) && dist > 1.0 && dist < 110.0 {
+                            let local_x = (p.x - pos.x) as f32;
+                            let local_y = (p.y - pos.y) as f32;
+                            let in_head = local_y < (TOP + EDGE / 2) as f32;
+                            let fast = dist > 26.0;
+
+                            // Immediate physical response to petting.
+                            tilt.vel += (dx as f32 * 0.022).clamp(-0.65, 0.65);
+                            if fast {
+                                scale_y.vel += if dx >= 0 { 0.45 } else { -0.45 };
+                            }
+                            last_pet_input = Instant::now();
+                            pet_charge += dist;
+                            pet_deep += dist;
+                            pet_spark += dist;
+
+                            // Wake up gently if dozing or absorbed in work/play.
+                            if life == Life::Dozing && pet_charge > 70.0 {
+                                switch_life(
+                                    &mut life,
+                                    Life::ReactPet,
+                                    4.0,
+                                    &mut state_began,
+                                    &mut state_duration,
+                                    &mut transition,
+                                    &last_drawn,
+                                    &mut dirty,
+                                );
+                                offset_y.vel -= 45.0;
+                            }
+
+                            // Spawn subtle particle feedback right while petting.
+                            if pet_spark > 95.0 {
+                                pet_spark = 0.0;
+                                let kind = if in_head && !fast {
+                                    ParticleKind::Heart
+                                } else {
+                                    ParticleKind::Sparkle
+                                };
+                                spawn_particle(
+                                    &mut particles,
+                                    kind,
+                                    local_x.clamp(80.0, WIDTH as f32 - 80.0),
+                                    (local_y - 12.0).clamp(40.0, TOP as f32 + 60.0),
+                                    &mut rng,
+                                );
+                            }
+
+                            // Happy reaction after gentle continuous petting.
+                            if pet_charge > 260.0
+                                && !matches!(
+                                    life,
+                                    Life::ReactPet | Life::ReactCelebrate | Life::WorkingRemote
+                                )
+                            {
+                                pet_charge = 0.0;
+                                switch_life(
+                                    &mut life,
+                                    Life::ReactPet,
+                                    4.2,
+                                    &mut state_began,
+                                    &mut state_duration,
+                                    &mut transition,
+                                    &last_drawn,
+                                    &mut dirty,
+                                );
+                                offset_y.vel -= 55.0;
+                                for _ in 0..2 {
+                                    let px = WIDTH as f32 * 0.5 + rng.range(-34.0, 34.0);
+                                    let py = TOP as f32 + rng.range(10.0, 34.0);
+                                    spawn_particle(
+                                        &mut particles,
+                                        ParticleKind::Heart,
+                                        px,
+                                        py,
+                                        &mut rng,
+                                    );
+                                }
+                            } else if pet_deep > 820.0
+                                && life != Life::ReactCelebrate
+                                && life != Life::WorkingRemote
+                            {
+                                pet_deep = 0.0;
+                                switch_life(
+                                    &mut life,
+                                    Life::ReactCelebrate,
+                                    5.0,
+                                    &mut state_began,
+                                    &mut state_duration,
+                                    &mut transition,
+                                    &last_drawn,
+                                    &mut dirty,
+                                );
+                                offset_y.vel -= 70.0;
+                                for i in 0..3 {
+                                    let px = WIDTH as f32 * 0.5 + rng.range(-42.0, 42.0);
+                                    let py = TOP as f32 + rng.range(6.0, 36.0);
+                                    spawn_particle(
+                                        &mut particles,
+                                        if i == 1 {
+                                            ParticleKind::Sparkle
+                                        } else {
+                                            ParticleKind::Heart
+                                        },
+                                        px,
+                                        py,
+                                        &mut rng,
+                                    );
+                                }
+                            }
+                            dirty = true;
                         }
                         hover_time = Instant::now();
                         last_hover = p;
@@ -604,22 +1101,62 @@ pub fn run() -> Result<()> {
                 }
                 WM_LBUTTONUP => {
                     ReleaseCapture();
-                    if let Some((_, _, moved)) = drag.take() {
+                    if let Some((_, _, _, moved)) = drag.take() {
                         if moved {
-                            if let Some(file) = position_file() {
-                                let _ = std::fs::write(file, format!("{},{}", pos.x, pos.y));
-                            }
+                            anchor = pos;
+                            walk_x = pos.x as f32;
+                            save_position(pos);
+                            // Soft landing bounce.
+                            scale_y.vel -= 2.8;
+                            offset_y.vel += 40.0;
+                            dirty = true;
                         } else {
-                            PostMessageW(hwnd, ACTION, 0, 0);
+                            // Poked!
+                            let now = Instant::now();
+                            if now.duration_since(last_poke) < Duration::from_millis(1800) {
+                                poke_streak += 1;
+                            } else {
+                                poke_streak = 1;
+                            }
+                            last_poke = now;
+
+                            scale_y.vel += 3.2;
+                            offset_y.vel -= 85.0;
+                            tilt.vel += rng.range(-0.9, 0.9);
+
+                            let next = if life == Life::Dozing {
+                                (Life::ReactPet, 4.0, ParticleKind::Sparkle)
+                            } else if poke_streak >= 3 {
+                                poke_streak = 0;
+                                (Life::ReactPet, 4.2, ParticleKind::Note)
+                            } else {
+                                (Life::ReactPoke, 3.8, ParticleKind::Sparkle)
+                            };
+                            if life != Life::WorkingRemote {
+                                switch_life(
+                                    &mut life,
+                                    next.0,
+                                    next.1,
+                                    &mut state_began,
+                                    &mut state_duration,
+                                    &mut transition,
+                                    &last_drawn,
+                                    &mut dirty,
+                                );
+                            }
+                            let p = cursor();
+                            spawn_particle(
+                                &mut particles,
+                                next.2,
+                                ((p.x - pos.x) as f32).clamp(70.0, WIDTH as f32 - 70.0),
+                                ((p.y - pos.y) as f32 - 14.0).clamp(40.0, TOP as f32 + 90.0),
+                                &mut rng,
+                            );
+                            dirty = true;
                         }
                     }
                 }
-                ACTION if unread.is_empty() => {
-                    motion = 2;
-                    began = Instant::now();
-                    dirty = true;
-                }
-                WM_RBUTTONUP | MENU => context(hwnd, visible, online, topmost),
+                WM_RBUTTONUP | MENU => context(hwnd, visible, topmost, autonomy),
                 TOGGLE_TOPMOST => {
                     if SetWindowPos(
                         hwnd,
@@ -634,52 +1171,34 @@ pub fn run() -> Result<()> {
                         topmost = !topmost;
                     }
                 }
+                TOGGLE_AUTONOMY => {
+                    autonomy = !autonomy;
+                    if !autonomy && matches!(life, Life::Stroll { .. } | Life::Playing | Life::WorkingAlong | Life::Peek) {
+                        switch_life(
+                            &mut life,
+                            Life::Idle,
+                            20.0,
+                            &mut state_began,
+                            &mut state_duration,
+                            &mut transition,
+                            &last_drawn,
+                            &mut dirty,
+                        );
+                    }
+                }
                 RESET | SHOW => {
-                    if action == RESET {
+                    if msg.message == RESET {
                         pos = home();
+                        anchor = pos;
+                        walk_x = pos.x as f32;
                         visible = true;
-                        if let Some(file) = position_file() {
-                            let _ = std::fs::write(file, format!("{},{}", pos.x, pos.y));
-                        }
+                        save_position(pos);
                     } else {
                         visible = !visible;
                     }
                     ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-                    SetTimer(hwnd, 1, if visible { 21 } else { 500 }, None);
+                    SetTimer(hwnd, 1, if visible { 16 } else { 500 }, None);
                     dirty = true;
-                }
-                ACTION | REPLY => {
-                    if !sending {
-                        let (source, text) = if action == ACTION {
-                            unread.pop_front().unwrap()
-                        } else {
-                            (String::new(), main_message.clone())
-                        };
-                        if source != session {
-                            drafts.insert(session, editor.text());
-                            session = source;
-                            let draft = drafts.remove(&session).unwrap_or_default();
-                            SetWindowTextW(editor.input, wide(&draft).as_ptr());
-                        }
-                        let title = if session.is_empty() {
-                            main_message = text.clone();
-                            String::from("Muse")
-                        } else {
-                            format!("Muse  ·  {session}")
-                        };
-                        SetWindowTextW(editor.title, wide(&title).as_ptr());
-                        SetWindowTextW(editor.history, wide(&text.replace("\r\n", "\n").replace('\n', "\r\n")).as_ptr());
-                        dirty = true;
-                    }
-                    editor.show(pos);
-                }
-                APPLY if online && !sending => {
-                    let text = editor.text();
-                    if !text.is_empty() && input.send((session.clone(), text)).is_ok() {
-                        sending = true;
-                        EnableWindow(editor.send, 0);
-                        EnableWindow(editor.input, 0);
-                    }
                 }
                 EXIT => break,
                 _ => {
@@ -691,7 +1210,6 @@ pub fn run() -> Result<()> {
         Shell_NotifyIconW(NIM_DELETE, &tray);
         DestroyIcon(tray.hIcon);
         DestroyWindow(hwnd);
-        DeleteObject(editor.font);
         Ok(())
     }
 }
