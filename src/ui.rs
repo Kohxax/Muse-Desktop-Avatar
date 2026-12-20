@@ -18,7 +18,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, SystemInformation::*},
+        System::{LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::*},
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
@@ -32,6 +32,11 @@ const EXIT: u32 = WM_APP + 5;
 const TOGGLE_TOPMOST: u32 = WM_APP + 6;
 const TOGGLE_AUTONOMY: u32 = WM_APP + 7;
 const TOGGLE_SLEEP: u32 = WM_APP + 8;
+const TOGGLE_STARTUP: u32 = WM_APP + 9;
+
+const RUN_SUBKEY: windows_sys::core::PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: windows_sys::core::PCWSTR = w!("MuseDesktop");
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -156,7 +161,57 @@ fn save_position(p: POINT) {
     }
 }
 
-fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool, sleeping: bool) {
+fn startup_enabled() -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_READ, &mut key) != ERROR_SUCCESS {
+            return false;
+        }
+        let mut kind = 0u32;
+        let mut len = 0u32;
+        let ok = RegQueryValueExW(key, RUN_VALUE, null_mut(), &mut kind, null_mut(), &mut len)
+            == ERROR_SUCCESS
+            && kind == REG_SZ
+            && len > 2;
+        RegCloseKey(key);
+        ok
+    }
+}
+
+fn set_startup(enable: bool) -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        if RegCreateKeyW(HKEY_CURRENT_USER, RUN_SUBKEY, &mut key) != ERROR_SUCCESS {
+            return false;
+        }
+        let status = if enable {
+            let Ok(exe) = std::env::current_exe() else {
+                RegCloseKey(key);
+                return false;
+            };
+            let cmd = wide(&format!("\"{}\"", exe.display()));
+            RegSetValueExW(
+                key,
+                RUN_VALUE,
+                0,
+                REG_SZ,
+                cmd.as_ptr().cast(),
+                (cmd.len() * size_of::<u16>()) as u32,
+            )
+        } else {
+            let s = RegDeleteValueW(key, RUN_VALUE);
+            if s == ERROR_FILE_NOT_FOUND {
+                ERROR_SUCCESS
+            } else {
+                s
+            }
+        };
+        RegCloseKey(key);
+        status == ERROR_SUCCESS
+    }
+}
+
+fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool, sleeping: bool, startup: bool) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(
@@ -182,6 +237,12 @@ fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool, sleeping: b
             MF_STRING | if autonomy { MF_CHECKED } else { MF_UNCHECKED },
             TOGGLE_AUTONOMY as _,
             w!("気ままに動く"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if startup { MF_CHECKED } else { MF_UNCHECKED },
+            TOGGLE_STARTUP as _,
+            w!("スタートアップに登録"),
         );
         AppendMenuW(menu, MF_STRING, RESET as _, w!("右下に戻す"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1170,7 +1231,18 @@ pub fn run() -> Result<()> {
                         }
                     }
                 }
-                WM_RBUTTONUP | MENU => context(hwnd, visible, topmost, autonomy, life == Life::Dozing),
+                WM_RBUTTONUP | MENU => context(
+                    hwnd,
+                    visible,
+                    topmost,
+                    autonomy,
+                    life == Life::Dozing,
+                    startup_enabled(),
+                ),
+                TOGGLE_STARTUP => {
+                    let enable = !startup_enabled();
+                    let _ = set_startup(enable);
+                }
                 TOGGLE_SLEEP => {
                     if life == Life::Dozing {
                         switch_life(
