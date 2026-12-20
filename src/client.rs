@@ -88,6 +88,66 @@ impl Client {
         self.ws.send(Message::Ping(Default::default()))?;
         Ok(())
     }
+    pub fn open_control(&mut self) -> Result<i64> {
+        let header = |key: &str, value: &str| Header {
+            key: key.into(),
+            value: value.into(),
+        };
+        let headers = vec![
+            header("x-app-id", "musegadget"),
+            header("x-request-id", &Uuid::new_v4().to_string()),
+        ];
+        let request = Http {
+            verb: "POST".into(),
+            path: "/api/gadget/control".into(),
+            headers,
+            body: Vec::new(),
+            end: false,
+        };
+        self.next += 1;
+        let stream_id = self.next;
+        let frame = Frame {
+            id: stream_id,
+            request: Some(request),
+            ..Default::default()
+        };
+        self.send_frame(6, frame)?;
+        Ok(stream_id)
+    }
+    pub fn send_chunk(
+        &mut self,
+        stream_id: i64,
+        service: i32,
+        body: Vec<u8>,
+        end: bool,
+    ) -> Result<()> {
+        let frame = Frame {
+            id: stream_id,
+            chunk: Some(Chunk { body, end }),
+            ..Default::default()
+        };
+        self.send_frame(service, frame)
+    }
+    fn send_frame(&mut self, service: i32, frame: Frame) -> Result<()> {
+        let payload = Request {
+            service,
+            frame: Some(frame),
+        }
+        .encode_to_vec();
+        ensure!(payload.len() <= 65489, "送信サイズ超過");
+        self.next += 1;
+        let packet = Packet {
+            id: self.next,
+            index: 0,
+            count: 1,
+            data: payload,
+        }
+        .encode_to_vec();
+        let mut buf = vec![0; packet.len() + 16];
+        self.cipher.write_message(&packet, &mut buf)?;
+        self.ws.send(Message::binary(buf))?;
+        Ok(())
+    }
     pub fn send(&mut self, path: &str, body: Option<Vec<u8>>) -> Result<i64> {
         let header = |key: &str, value: &str| Header {
             key: key.into(),

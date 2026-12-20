@@ -4,7 +4,9 @@ mod avatar;
 mod bluetooth;
 mod chat;
 mod client;
+mod control;
 mod dodge;
+mod journal;
 mod render;
 mod ui;
 mod video;
@@ -22,8 +24,42 @@ fn run() -> Result<()> {
         Some("--check") => {
             let mut c = client::Client::open()?;
             let _ = avatar::sync(&mut c)?;
-            c.subscribe()?;
-            println!("Muse VM / avatar / subscription OK");
+            let _ = c.subscribe()?;
+            let cid = c.open_control()?;
+            let reg_id = uuid::Uuid::new_v4().to_string();
+            let reg = control::register_message(&c.node, &reg_id);
+            c.send_chunk(cid, 6, control::encode_message(&reg), false)?;
+            let mut dec = control::Decoder::new();
+            let mut registered = false;
+            for _ in 0..16 {
+                let Some(frame) = c.poll()? else { break };
+                if frame.id != cid {
+                    continue;
+                }
+                let data = if let Some(r) = frame.response {
+                    anyhow::ensure!((200..300).contains(&r.status), "control HTTP {}", r.status);
+                    r.body
+                } else if let Some(ch) = frame.chunk {
+                    ch.body
+                } else {
+                    anyhow::bail!("control reset");
+                };
+                for msg in dec.feed(&data)? {
+                    if msg.get("id").and_then(|v| v.as_str()) == Some(reg_id.as_str()) {
+                        anyhow::ensure!(
+                            msg.get("error").is_none() && msg.get("ok") != Some(&serde_json::Value::Bool(false)),
+                            "link.register rejected: {msg}"
+                        );
+                        registered = true;
+                        break;
+                    }
+                }
+                if registered {
+                    break;
+                }
+            }
+            anyhow::ensure!(registered, "link.register ACK timeout");
+            println!("Muse VM / avatar / subscription / link.register OK");
             Ok(())
         }
         Some("--discover") => {

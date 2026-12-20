@@ -1,7 +1,9 @@
 use crate::{
     avatar::{self, CALL_IDLE, CELEBRATE, IDLE, MAKING, MOTIONS, WAKING, WORKING},
     chat::{self, Event},
+    control::ReactOutcome,
     dodge,
+    journal::Journal,
     render::*,
     video::{self, Clip},
 };
@@ -474,6 +476,7 @@ enum Life {
     Stroll { target_x: f32, dir: f32 },
     Evade { target_x: f32, target_y: f32, dir: f32, speed: f32 },
     Hop { hops: u8, dir: f32 },
+    Nod,
     Playing,
     Peek,
     Dozing,
@@ -489,9 +492,12 @@ impl Life {
     fn motion(self) -> usize {
         match self {
             Life::Greeting | Life::NoticeReply | Life::ReactPet | Life::Hop { .. } => WAKING,
-            Life::Idle | Life::Stroll { .. } | Life::Evade { .. } | Life::Dozing | Life::ReactPoke => {
-                CALL_IDLE
-            }
+            Life::Idle
+            | Life::Stroll { .. }
+            | Life::Evade { .. }
+            | Life::Nod
+            | Life::Dozing
+            | Life::ReactPoke => CALL_IDLE,
             Life::Playing => MAKING,
             Life::WorkingRemote => WORKING,
             Life::Peek | Life::ReactPokeMulti => IDLE,
@@ -500,6 +506,23 @@ impl Life {
     }
     fn has_ground_shadow(self) -> bool {
         matches!(self.motion(), CALL_IDLE | WAKING | MAKING)
+    }
+    fn journal_info(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Life::Greeting => ("greeting", "挨拶", "waking"),
+            Life::Idle => ("idle", "待機", "normal"),
+            Life::Stroll { .. } | Life::Evade { .. } => ("walking", "歩行", "normal"),
+            Life::Hop { .. } => ("jumping", "ジャンプ", "happy"),
+            Life::Nod => ("nodding", "うなずき", "normal"),
+            Life::Playing => ("playing", "遊び", "playing"),
+            Life::Peek => ("peeking", "覗き込み", "curious"),
+            Life::Dozing => ("sleeping", "立ち寝", "sleeping"),
+            Life::WorkingRemote => ("working", "作業中", "working"),
+            Life::NoticeReply => ("waving", "手を振る", "happy"),
+            Life::ReactPet => ("happy", "喜び", "happy"),
+            Life::ReactCelebrate => ("celebrating", "お祝い", "celebrating"),
+            Life::ReactPoke | Life::ReactPokeMulti => ("poked", "つつかれ反応", "surprised"),
+        }
     }
 }
 
@@ -685,8 +708,15 @@ pub fn run() -> Result<()> {
         load_clips(dir.clone(), load_order.clone(), media.clone());
 
         let (tx, events) = mpsc::channel();
+        let dir_rev = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let journal = Journal::load(dir_rev, sleep_still.is_some());
         let bg_tx = tx.clone();
-        thread::spawn(move || chat::run(bg_tx));
+        let bg_journal = journal.clone();
+        thread::spawn(move || chat::run(bg_tx, bg_journal));
 
         let mut rng = Rng::new();
         let mut topmost = initial.topmost;
@@ -700,6 +730,8 @@ pub fn run() -> Result<()> {
         let mut occluded_since: Option<Instant> = None;
         let mut evade_cooldown = Instant::now() - Duration::from_secs(10);
         let mut last_wake_greet = Instant::now() - Duration::from_secs(30);
+        let mut journal_flush = Instant::now();
+        let mut synced_life = Life::Greeting;
 
         let mut life = Life::Greeting;
         let mut state_began = Instant::now();
@@ -801,6 +833,14 @@ pub fn run() -> Result<()> {
                                     }
                                 }
                                 if manual || updated {
+                                    if let Ok(mut j) = journal.lock() {
+                                        let rev = dir
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        j.set_appearance(rev, sleep_still.is_some());
+                                    }
                                     scale_y.vel += 1.4;
                                     let px = WIDTH as f32 * 0.5 + rng.range(-24.0, 24.0);
                                     spawn_particle(
@@ -811,6 +851,168 @@ pub fn run() -> Result<()> {
                                         &mut rng,
                                     );
                                 }
+                            }
+                            Event::React(req) => {
+                                let kind = req.kind;
+                                let outcome = if !visible {
+                                    ReactOutcome::Ignored {
+                                        kind,
+                                        reason: "hidden".into(),
+                                    }
+                                } else if drag.is_some() {
+                                    ReactOutcome::Ignored {
+                                        kind,
+                                        reason: "user_dragging".into(),
+                                    }
+                                } else if last_pet_input.elapsed() < Duration::from_secs(2) {
+                                    ReactOutcome::Ignored {
+                                        kind,
+                                        reason: "user_petting".into(),
+                                    }
+                                } else if life == Life::WorkingRemote {
+                                    ReactOutcome::Ignored {
+                                        kind,
+                                        reason: "busy_working".into(),
+                                    }
+                                } else {
+                                    match kind.as_str() {
+                                        "wave" => {
+                                            switch_life(
+                                                &mut life,
+                                                Life::NoticeReply,
+                                                4.6,
+                                                &mut state_began,
+                                                &mut state_duration,
+                                                &mut transition,
+                                                &last_drawn,
+                                                &mut dirty,
+                                            );
+                                            offset_y.vel -= 55.0;
+                                            scale_y.vel += 1.6;
+                                            spawn_particle(
+                                                &mut particles,
+                                                ParticleKind::Note,
+                                                WIDTH as f32 * 0.5 + 32.0,
+                                                TOP as f32 + 14.0,
+                                                &mut rng,
+                                            );
+                                            spawn_particle(
+                                                &mut particles,
+                                                ParticleKind::Sparkle,
+                                                WIDTH as f32 * 0.5 - 30.0,
+                                                TOP as f32 + 18.0,
+                                                &mut rng,
+                                            );
+                                            ReactOutcome::Accepted(kind)
+                                        }
+                                        "happy" => {
+                                            switch_life(
+                                                &mut life,
+                                                Life::ReactCelebrate,
+                                                5.0,
+                                                &mut state_began,
+                                                &mut state_duration,
+                                                &mut transition,
+                                                &last_drawn,
+                                                &mut dirty,
+                                            );
+                                            offset_y.vel -= 70.0;
+                                            scale_y.vel += 2.0;
+                                            for i in 0..3 {
+                                                let px = WIDTH as f32 * 0.5 + rng.range(-40.0, 40.0);
+                                                let py = TOP as f32 + rng.range(8.0, 34.0);
+                                                spawn_particle(
+                                                    &mut particles,
+                                                    if i == 1 {
+                                                        ParticleKind::Sparkle
+                                                    } else {
+                                                        ParticleKind::Heart
+                                                    },
+                                                    px,
+                                                    py,
+                                                    &mut rng,
+                                                );
+                                            }
+                                            ReactOutcome::Accepted(kind)
+                                        }
+                                        "nod" => {
+                                            switch_life(
+                                                &mut life,
+                                                Life::Nod,
+                                                1.45,
+                                                &mut state_began,
+                                                &mut state_duration,
+                                                &mut transition,
+                                                &last_drawn,
+                                                &mut dirty,
+                                            );
+                                            let px = WIDTH as f32 * 0.5 + rng.range(-24.0, 24.0);
+                                            spawn_particle(
+                                                &mut particles,
+                                                ParticleKind::Sparkle,
+                                                px,
+                                                TOP as f32 + 16.0,
+                                                &mut rng,
+                                            );
+                                            ReactOutcome::Accepted(kind)
+                                        }
+                                        "sleep" => {
+                                            if life == Life::Dozing {
+                                                ReactOutcome::Ignored {
+                                                    kind,
+                                                    reason: "already_asleep".into(),
+                                                }
+                                            } else {
+                                                switch_life(
+                                                    &mut life,
+                                                    Life::Dozing,
+                                                    0.0,
+                                                    &mut state_began,
+                                                    &mut state_duration,
+                                                    &mut transition,
+                                                    &last_drawn,
+                                                    &mut dirty,
+                                                );
+                                                ReactOutcome::Accepted(kind)
+                                            }
+                                        }
+                                        "wake" => {
+                                            if life != Life::Dozing {
+                                                ReactOutcome::Ignored {
+                                                    kind,
+                                                    reason: "already_awake".into(),
+                                                }
+                                            } else {
+                                                switch_life(
+                                                    &mut life,
+                                                    Life::Greeting,
+                                                    3.8,
+                                                    &mut state_began,
+                                                    &mut state_duration,
+                                                    &mut transition,
+                                                    &last_drawn,
+                                                    &mut dirty,
+                                                );
+                                                offset_y.vel -= 50.0;
+                                                scale_y.vel += 1.5;
+                                                let px = WIDTH as f32 * 0.5 + rng.range(-28.0, 28.0);
+                                                spawn_particle(
+                                                    &mut particles,
+                                                    ParticleKind::Sparkle,
+                                                    px,
+                                                    TOP as f32 + 16.0,
+                                                    &mut rng,
+                                                );
+                                                ReactOutcome::Accepted(kind)
+                                            }
+                                        }
+                                        _ => ReactOutcome::Ignored {
+                                            kind,
+                                            reason: "unknown_kind".into(),
+                                        },
+                                    }
+                                };
+                                let _ = req.reply.send(outcome);
                             }
                             Event::Working => {
                                 working_ping = Instant::now();
@@ -865,6 +1067,21 @@ pub fn run() -> Result<()> {
                         }
                         clips[i] = Some(clip);
                         dirty = true;
+                    }
+
+                    // 2b. Periodically flush completed petting sessions & sync state to journal.
+                    if journal_flush.elapsed() >= Duration::from_secs(1) {
+                        journal_flush = Instant::now();
+                        if let Ok(mut j) = journal.lock() {
+                            j.flush_if_idle(false);
+                        }
+                    }
+                    if life != synced_life {
+                        synced_life = life;
+                        let (act, ja, expr) = life.journal_info();
+                        if let Ok(mut j) = journal.lock() {
+                            j.set_state(act, ja, expr);
+                        }
                     }
 
                     if !visible {
@@ -1260,6 +1477,7 @@ pub fn run() -> Result<()> {
                             }
                             Life::Greeting
                             | Life::Hop { .. }
+                            | Life::Nod
                             | Life::Peek
                             | Life::ReactPet
                             | Life::ReactCelebrate
@@ -1347,6 +1565,19 @@ pub fn run() -> Result<()> {
                                     // Soft landing squash.
                                     let u = (t - 0.78) / 0.22;
                                     extra_sy = -(u * std::f32::consts::PI).sin() * 0.075;
+                                }
+                            }
+                        }
+                        Life::Nod => {
+                            let cycle = 0.62f32;
+                            let idx = (state_secs / cycle).floor() as u8;
+                            if idx < 2 {
+                                let t = (state_secs % cycle) / cycle;
+                                if t < 0.55 {
+                                    let u = t / 0.55;
+                                    let s = (u * std::f32::consts::PI).sin();
+                                    extra_sy = -s * 0.085;
+                                    extra_y = s * 2.5;
                                 }
                             }
                         }
@@ -1508,6 +1739,9 @@ pub fn run() -> Result<()> {
                                 scale_y.vel += if dx >= 0 { 0.45 } else { -0.45 };
                             }
                             last_pet_input = Instant::now();
+                            if let Ok(mut j) = journal.lock() {
+                                j.on_pet_motion(dist);
+                            }
                             pet_charge += dist;
                             pet_deep += dist;
                             pet_spark += dist;
@@ -1630,6 +1864,9 @@ pub fn run() -> Result<()> {
                                 poke_streak = 1;
                             }
                             last_poke = now;
+                            if let Ok(mut j) = journal.lock() {
+                                j.on_poke();
+                            }
 
                             scale_y.vel += 3.2;
                             offset_y.vel -= 85.0;
@@ -1818,6 +2055,9 @@ pub fn run() -> Result<()> {
                     DispatchMessageW(&msg);
                 }
             }
+        }
+        if let Ok(mut j) = journal.lock() {
+            j.flush_if_idle(true);
         }
         Shell_NotifyIconW(NIM_DELETE, &tray);
         DestroyIcon(tray.hIcon);
