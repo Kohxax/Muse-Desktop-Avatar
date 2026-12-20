@@ -65,34 +65,42 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
-fn screen(p: POINT) -> RECT {
+fn monitor_info(p: POINT) -> MONITORINFO {
     unsafe {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as _,
             ..Default::default()
         };
         GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut info);
-        info.rcWork
+        info
     }
 }
 
 fn home() -> POINT {
-    let area = screen(POINT::default());
+    let area = monitor_info(POINT::default()).rcWork;
+    // Align the feet right onto the bottom edge (compensating for the ~8px bottom margin in frames).
     POINT {
-        x: area.right - WIDTH - 8,
-        y: area.bottom - HEIGHT + BOTTOM_PAD,
+        x: area.right - WIDTH + (WIDTH - EDGE) / 2 - 8,
+        y: area.bottom - TOP - EDGE + 8,
     }
 }
 
 fn constrain(p: POINT) -> POINT {
-    let area = screen(POINT {
+    let mon = monitor_info(POINT {
         x: p.x + WIDTH / 2,
-        y: p.y + HEIGHT - EDGE / 2,
-    });
-    let max_y = (area.bottom - HEIGHT + BOTTOM_PAD).max(area.top);
+        y: p.y + TOP + EDGE / 2,
+    })
+    .rcMonitor;
+    let side_pad = (WIDTH - EDGE) / 2;
+    let min_x = mon.left - side_pad;
+    let max_x = (mon.right - WIDTH + side_pad).max(min_x);
+    let min_y = mon.top - TOP;
+    // Allow placing all the way down to (and slightly past) the very bottom of the monitor,
+    // while keeping at least the top of the head reachable.
+    let max_y = (mon.bottom - TOP - 48).max(min_y);
     POINT {
-        x: p.x.clamp(area.left, (area.right - WIDTH).max(area.left)),
-        y: p.y.clamp(area.top, max_y),
+        x: p.x.clamp(min_x, max_x),
+        y: p.y.clamp(min_y, max_y),
     }
 }
 
@@ -645,10 +653,11 @@ pub fn run() -> Result<()> {
                                         } else if r < doze_p + 0.34 && clips[MAKING].is_some() {
                                             (Life::Playing, rng.range(10.0, 16.0))
                                         } else if r < doze_p + 0.72 {
-                                            let area = screen(pos);
-                                            let min_x = (anchor.x - 90).max(area.left) as f32;
+                                            let mon = monitor_info(pos).rcMonitor;
+                                            let side_pad = (WIDTH - EDGE) / 2;
+                                            let min_x = (anchor.x - 90).max(mon.left - side_pad) as f32;
                                             let max_x = (anchor.x + 90)
-                                                .min((area.right - WIDTH).max(area.left))
+                                                .min((mon.right - WIDTH + side_pad).max(mon.left - side_pad))
                                                 as f32;
                                             let mut target = rng.range(min_x, max_x);
                                             if (target - walk_x).abs() < 28.0 {
