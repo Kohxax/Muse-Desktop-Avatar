@@ -31,6 +31,7 @@ const RESET: u32 = WM_APP + 4;
 const EXIT: u32 = WM_APP + 5;
 const TOGGLE_TOPMOST: u32 = WM_APP + 6;
 const TOGGLE_AUTONOMY: u32 = WM_APP + 7;
+const TOGGLE_SLEEP: u32 = WM_APP + 8;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -147,7 +148,7 @@ fn save_position(p: POINT) {
     }
 }
 
-fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool) {
+fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool, sleeping: bool) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(
@@ -155,6 +156,12 @@ fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool) {
             MF_STRING,
             SHOW as _,
             if visible { w!("非表示") } else { w!("表示") },
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            TOGGLE_SLEEP as _,
+            if sleeping { w!("起こす") } else { w!("おやすみ") },
         );
         AppendMenuW(
             menu,
@@ -245,7 +252,6 @@ enum Life {
     Idle,
     Stroll { target_x: f32, dir: f32 },
     Playing,
-    WorkingAlong,
     Peek,
     Dozing,
     WorkingRemote,
@@ -253,24 +259,22 @@ enum Life {
     ReactPet,
     ReactCelebrate,
     ReactPoke,
+    ReactPokeMulti,
 }
 
 impl Life {
     fn motion(self) -> usize {
         match self {
             Life::Greeting | Life::NoticeReply | Life::ReactPet => WAKING,
-            Life::Idle | Life::Stroll { .. } | Life::Dozing => CALL_IDLE,
+            Life::Idle | Life::Stroll { .. } | Life::Dozing | Life::ReactPoke => CALL_IDLE,
             Life::Playing => MAKING,
-            Life::WorkingAlong | Life::WorkingRemote => WORKING,
-            Life::Peek | Life::ReactPoke => IDLE,
+            Life::WorkingRemote => WORKING,
+            Life::Peek | Life::ReactPokeMulti => IDLE,
             Life::ReactCelebrate => CELEBRATE,
         }
     }
     fn has_ground_shadow(self) -> bool {
-        matches!(
-            self.motion(),
-            CALL_IDLE | WAKING | MAKING
-        )
+        matches!(self.motion(), CALL_IDLE | WAKING | MAKING)
     }
 }
 
@@ -299,10 +303,17 @@ fn load_clips(dir: PathBuf, indices: Vec<usize>, out: mpsc::Sender<(PathBuf, usi
 fn resolve_frame<'a>(
     clips: &'a [Option<Clip>; MOTIONS.len()],
     still: &'a RgbaImage,
-    motion: usize,
+    sleep_still: Option<&'a RgbaImage>,
+    life: Life,
     elapsed_ms: u64,
     ping_pong: bool,
 ) -> (&'a RgbaImage, usize) {
+    if life == Life::Dozing {
+        if let Some(img) = sleep_still {
+            return (img, 900_000);
+        }
+    }
+    let motion = life.motion();
     let (actual_motion, clip) = if let Some(c) = clips[motion].as_ref() {
         (motion, Some(c))
     } else if let Some(c) = clips[CALL_IDLE].as_ref() {
@@ -318,7 +329,6 @@ fn resolve_frame<'a>(
         return (still, actual_motion * 10000);
     };
     let effective_ms = if ping_pong {
-        // Wave hands gently back and forth using the opening of `waking`.
         let phase = elapsed_ms % 1100;
         phase.min(1100 - phase)
     } else {
@@ -328,7 +338,13 @@ fn resolve_frame<'a>(
     (&c.frames[idx], actual_motion * 10000 + idx)
 }
 
-fn spawn_particle(particles: &mut Vec<Particle>, kind: ParticleKind, x: f32, y: f32, rng: &mut Rng) {
+fn spawn_particle(
+    particles: &mut Vec<Particle>,
+    kind: ParticleKind,
+    x: f32,
+    y: f32,
+    rng: &mut Rng,
+) {
     if particles.len() >= 18 {
         particles.remove(0);
     }
@@ -414,6 +430,7 @@ pub fn run() -> Result<()> {
                 image::imageops::FilterType::Lanczos3,
             )
             .to_rgba8();
+        let sleep_still = video::load_custom_still("sleep", EDGE as u32);
         let surface = Surface::new()?;
         let mut pos = load_position().unwrap_or_else(home);
         let mut anchor = pos;
@@ -455,6 +472,7 @@ pub fn run() -> Result<()> {
         let mut transition: Option<(RgbaImage, Instant)> = None;
         let mut last_drawn: RgbaImage = still.clone();
         let mut prev_stamp = usize::MAX;
+        let mut working_ping = Instant::now();
 
         // Soft spring physics for pet / poke / lift / bounce feel.
         let mut scale_y = Spring::new(1.0, 190.0, 14.0);
@@ -465,7 +483,7 @@ pub fn run() -> Result<()> {
         let mut ambient_timer = Instant::now();
         let mut last_tick = Instant::now();
 
-        // Petting & poking tracking (no numeric "affection" system, just short-term touch feel).
+        // Short-term touch feel tracking.
         let mut last_hover = cursor();
         let mut hover_time = Instant::now();
         let mut pet_charge = 0.0f32;
@@ -483,7 +501,9 @@ pub fn run() -> Result<()> {
                            transition: &mut Option<(RgbaImage, Instant)>,
                            last_drawn: &RgbaImage,
                            dirty: &mut bool| {
-            if life.motion() != new_life.motion() {
+            let visual_changed = life.motion() != new_life.motion()
+                || (*life == Life::Dozing) != (new_life == Life::Dozing);
+            if visual_changed {
                 *transition = Some((last_drawn.clone(), Instant::now()));
             }
             *life = new_life;
@@ -506,7 +526,7 @@ pub fn run() -> Result<()> {
                     let dt = (now - last_tick).as_secs_f32().clamp(0.004, 0.05);
                     last_tick = now;
 
-                    // 1. Handle background events (avatar sync & presence).
+                    // 1. Handle background events (avatar sync & remote Muse presence).
                     while let Ok(event) = events.try_recv() {
                         match event {
                             Event::Synced => {
@@ -530,7 +550,6 @@ pub fn run() -> Result<()> {
                                             DestroyIcon(old_icon);
                                         }
                                     } else {
-                                        // Same revision, load any newly synced variants (e.g. call_idle, making_something).
                                         let missing: Vec<usize> = load_order
                                             .iter()
                                             .copied()
@@ -541,16 +560,19 @@ pub fn run() -> Result<()> {
                                 }
                             }
                             Event::Working => {
-                                switch_life(
-                                    &mut life,
-                                    Life::WorkingRemote,
-                                    35.0,
-                                    &mut state_began,
-                                    &mut state_duration,
-                                    &mut transition,
-                                    &last_drawn,
-                                    &mut dirty,
-                                );
+                                working_ping = Instant::now();
+                                if life != Life::WorkingRemote {
+                                    switch_life(
+                                        &mut life,
+                                        Life::WorkingRemote,
+                                        60.0,
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
                             }
                             Event::Reply => {
                                 switch_life(
@@ -603,7 +625,7 @@ pub fn run() -> Result<()> {
                         pet_deep = (pet_deep - dt * 90.0).max(0.0);
                     }
 
-                    // 4. Autonomous life state machine.
+                    // 4. Autonomous life state machine (no local working; working is remote-only).
                     let is_dragging = drag.as_ref().is_some_and(|d| d.3);
                     let state_secs = state_began.elapsed().as_secs_f32();
                     if !is_dragging {
@@ -614,18 +636,20 @@ pub fn run() -> Result<()> {
                                     let hour = local_hour();
                                     let late_night = !(6..23).contains(&hour);
                                     let next = if idle_s > 180.0 {
-                                        (Life::Dozing, rng.range(45.0, 90.0))
-                                    } else if idle_s < 30.0 {
+                                        (Life::Dozing, rng.range(50.0, 95.0))
+                                    } else {
                                         let r = rng.f32();
-                                        if r < 0.30 && clips[WORKING].is_some() {
-                                            (Life::WorkingAlong, rng.range(20.0, 36.0))
-                                        } else if r < 0.58 && clips[MAKING].is_some() {
+                                        let doze_p = if late_night { 0.35 } else { 0.14 };
+                                        if r < doze_p {
+                                            (Life::Dozing, rng.range(30.0, 60.0))
+                                        } else if r < doze_p + 0.34 && clips[MAKING].is_some() {
                                             (Life::Playing, rng.range(10.0, 16.0))
-                                        } else if r < 0.84 {
+                                        } else if r < doze_p + 0.72 {
                                             let area = screen(pos);
                                             let min_x = (anchor.x - 90).max(area.left) as f32;
-                                            let max_x =
-                                                (anchor.x + 90).min((area.right - WIDTH).max(area.left)) as f32;
+                                            let max_x = (anchor.x + 90)
+                                                .min((area.right - WIDTH).max(area.left))
+                                                as f32;
                                             let mut target = rng.range(min_x, max_x);
                                             if (target - walk_x).abs() < 28.0 {
                                                 target = if walk_x > anchor.x as f32 {
@@ -634,30 +658,6 @@ pub fn run() -> Result<()> {
                                                     max_x
                                                 };
                                             }
-                                            let dir_sign = if target >= walk_x { 1.0 } else { -1.0 };
-                                            (
-                                                Life::Stroll {
-                                                    target_x: target,
-                                                    dir: dir_sign,
-                                                },
-                                                6.0,
-                                            )
-                                        } else {
-                                            (Life::Peek, 4.8)
-                                        }
-                                    } else {
-                                        let r = rng.f32();
-                                        let doze_p = if late_night { 0.45 } else { 0.16 };
-                                        if r < doze_p {
-                                            (Life::Dozing, rng.range(30.0, 60.0))
-                                        } else if r < doze_p + 0.36 && clips[MAKING].is_some() {
-                                            (Life::Playing, rng.range(10.0, 15.0))
-                                        } else if r < doze_p + 0.68 {
-                                            let area = screen(pos);
-                                            let min_x = (anchor.x - 85).max(area.left) as f32;
-                                            let max_x =
-                                                (anchor.x + 85).min((area.right - WIDTH).max(area.left)) as f32;
-                                            let target = rng.range(min_x, max_x);
                                             let dir_sign = if target >= walk_x { 1.0 } else { -1.0 };
                                             (
                                                 Life::Stroll {
@@ -725,12 +725,12 @@ pub fn run() -> Result<()> {
                                     dirty = true;
                                 }
                             }
-                            Life::WorkingAlong => {
-                                if state_secs >= state_duration || user_idle_secs() > 45.0 || !autonomy {
+                            Life::WorkingRemote => {
+                                if working_ping.elapsed().as_secs_f32() >= 45.0 {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
-                                        rng.range(16.0, 30.0),
+                                        rng.range(14.0, 28.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut transition,
@@ -751,7 +751,10 @@ pub fn run() -> Result<()> {
                                         &mut rng,
                                     );
                                 }
-                                if state_secs >= state_duration && user_idle_secs() < 60.0 {
+                                if state_duration > 0.0
+                                    && state_secs >= state_duration
+                                    && user_idle_secs() < 60.0
+                                {
                                     switch_life(
                                         &mut life,
                                         Life::Greeting,
@@ -817,10 +820,10 @@ pub fn run() -> Result<()> {
                             }
                             Life::Greeting
                             | Life::Peek
-                            | Life::WorkingRemote
                             | Life::ReactPet
                             | Life::ReactCelebrate
-                            | Life::ReactPoke => {
+                            | Life::ReactPoke
+                            | Life::ReactPokeMulti => {
                                 if state_secs >= state_duration {
                                     switch_life(
                                         &mut life,
@@ -842,7 +845,6 @@ pub fn run() -> Result<()> {
                         scale_y.target = 1.05;
                         offset_y.target = -8.0;
                     } else if drag.is_some() {
-                        // Pressed down before dragging
                         scale_y.target = 0.91;
                         offset_y.target = 0.0;
                         tilt.target = 0.0;
@@ -860,9 +862,10 @@ pub fn run() -> Result<()> {
                     tilt.step(dt);
                     offset_y.step(dt);
 
-                    // Add gentle procedural motion for stroll / dozing.
+                    // Add gentle procedural motion for stroll / standing sleep.
                     let mut extra_tilt = 0.0f32;
                     let mut extra_y = 0.0f32;
+                    let mut extra_sy = 0.0f32;
                     match life {
                         Life::Stroll { dir, .. } => {
                             let phase = state_secs * 9.5;
@@ -870,13 +873,15 @@ pub fn run() -> Result<()> {
                             extra_tilt = dir * 0.035 + phase.sin() * 0.04;
                         }
                         Life::Dozing => {
-                            extra_tilt = (state_secs * 1.1).sin() * 0.045;
-                            extra_y = ((state_secs * 1.1).cos() * 0.5 + 0.5) * 2.0;
+                            // Slow peaceful breathing + sleepy sway.
+                            extra_sy = (state_secs * 1.35).sin() * 0.018;
+                            extra_tilt = (state_secs * 0.85).sin() * 0.042;
+                            extra_y = ((state_secs * 0.85).cos() * 0.5 + 0.5) * 1.5;
                         }
                         _ => {}
                     }
 
-                    let sy = scale_y.val.clamp(0.76, 1.22);
+                    let sy = (scale_y.val + extra_sy).clamp(0.76, 1.22);
                     let sx = (1.0 / sy.sqrt()).clamp(0.84, 1.18);
                     let pose = Pose {
                         scale_x: sx,
@@ -897,15 +902,21 @@ pub fn run() -> Result<()> {
                     }
                     particles.retain(|p| p.age < p.life);
 
-                    // 7. Resolve video frame & crossfade.
+                    // 7. Resolve video/still frame & crossfade.
                     let speed = if life == Life::Dozing { 0.55 } else { 1.0 };
                     let elapsed_ms = (state_began.elapsed().as_millis() as f32 * speed) as u64;
                     let ping_pong = life == Life::NoticeReply && elapsed_ms >= 1400;
-                    let (frame, stamp) =
-                        resolve_frame(&clips, &still, life.motion(), elapsed_ms, ping_pong);
+                    let (frame, stamp) = resolve_frame(
+                        &clips,
+                        &still,
+                        sleep_still.as_ref(),
+                        life,
+                        elapsed_ms,
+                        ping_pong,
+                    );
 
                     let blend_t = transition.as_ref().map(|(_, began)| {
-                        (began.elapsed().as_secs_f32() / 0.20).clamp(0.0, 1.0)
+                        (began.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0)
                     });
                     if blend_t.is_some_and(|t| t >= 1.0) {
                         transition = None;
@@ -989,7 +1000,6 @@ pub fn run() -> Result<()> {
                             let in_head = local_y < (TOP + EDGE / 2) as f32;
                             let fast = dist > 26.0;
 
-                            // Immediate physical response to petting.
                             tilt.vel += (dx as f32 * 0.022).clamp(-0.65, 0.65);
                             if fast {
                                 scale_y.vel += if dx >= 0 { 0.45 } else { -0.45 };
@@ -999,7 +1009,6 @@ pub fn run() -> Result<()> {
                             pet_deep += dist;
                             pet_spark += dist;
 
-                            // Wake up gently if dozing or absorbed in work/play.
                             if life == Life::Dozing && pet_charge > 70.0 {
                                 switch_life(
                                     &mut life,
@@ -1014,7 +1023,6 @@ pub fn run() -> Result<()> {
                                 offset_y.vel -= 45.0;
                             }
 
-                            // Spawn subtle particle feedback right while petting.
                             if pet_spark > 95.0 {
                                 pet_spark = 0.0;
                                 let kind = if in_head && !fast {
@@ -1031,7 +1039,6 @@ pub fn run() -> Result<()> {
                                 );
                             }
 
-                            // Happy reaction after gentle continuous petting.
                             if pet_charge > 260.0
                                 && !matches!(
                                     life,
@@ -1106,12 +1113,10 @@ pub fn run() -> Result<()> {
                             anchor = pos;
                             walk_x = pos.x as f32;
                             save_position(pos);
-                            // Soft landing bounce.
                             scale_y.vel -= 2.8;
                             offset_y.vel += 40.0;
                             dirty = true;
                         } else {
-                            // Poked!
                             let now = Instant::now();
                             if now.duration_since(last_poke) < Duration::from_millis(1800) {
                                 poke_streak += 1;
@@ -1128,9 +1133,9 @@ pub fn run() -> Result<()> {
                                 (Life::ReactPet, 4.0, ParticleKind::Sparkle)
                             } else if poke_streak >= 3 {
                                 poke_streak = 0;
-                                (Life::ReactPet, 4.2, ParticleKind::Note)
+                                (Life::ReactPokeMulti, 4.2, ParticleKind::Note)
                             } else {
-                                (Life::ReactPoke, 3.8, ParticleKind::Sparkle)
+                                (Life::ReactPoke, 1.4, ParticleKind::Sparkle)
                             };
                             if life != Life::WorkingRemote {
                                 switch_life(
@@ -1156,7 +1161,34 @@ pub fn run() -> Result<()> {
                         }
                     }
                 }
-                WM_RBUTTONUP | MENU => context(hwnd, visible, topmost, autonomy),
+                WM_RBUTTONUP | MENU => context(hwnd, visible, topmost, autonomy, life == Life::Dozing),
+                TOGGLE_SLEEP => {
+                    if life == Life::Dozing {
+                        switch_life(
+                            &mut life,
+                            Life::Greeting,
+                            3.6,
+                            &mut state_began,
+                            &mut state_duration,
+                            &mut transition,
+                            &last_drawn,
+                            &mut dirty,
+                        );
+                        offset_y.vel -= 45.0;
+                    } else if life != Life::WorkingRemote {
+                        // Manual sleep stays asleep until woken or interacted with (duration = 0.0).
+                        switch_life(
+                            &mut life,
+                            Life::Dozing,
+                            0.0,
+                            &mut state_began,
+                            &mut state_duration,
+                            &mut transition,
+                            &last_drawn,
+                            &mut dirty,
+                        );
+                    }
+                }
                 TOGGLE_TOPMOST => {
                     if SetWindowPos(
                         hwnd,
@@ -1173,7 +1205,9 @@ pub fn run() -> Result<()> {
                 }
                 TOGGLE_AUTONOMY => {
                     autonomy = !autonomy;
-                    if !autonomy && matches!(life, Life::Stroll { .. } | Life::Playing | Life::WorkingAlong | Life::Peek) {
+                    if !autonomy
+                        && matches!(life, Life::Stroll { .. } | Life::Playing | Life::Peek)
+                    {
                         switch_life(
                             &mut life,
                             Life::Idle,

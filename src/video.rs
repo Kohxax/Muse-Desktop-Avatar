@@ -1,4 +1,4 @@
-use crate::avatar::matte;
+use crate::{account, avatar::matte};
 use anyhow::{Context, Result, ensure};
 use image::{
     RgbaImage,
@@ -8,6 +8,10 @@ use std::{collections::VecDeque, path::Path};
 use windows::{Win32::Media::MediaFoundation::*, core::HSTRING};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+// Target full-body proportions matched to `still.png` / `waking` / `making_something`.
+const FULL_BODY_HEIGHT_RATIO: f32 = 0.935;
+const FULL_BODY_BOTTOM_RATIO: f32 = 0.037;
 
 struct Reader {
     source: IMFSourceReader,
@@ -84,22 +88,12 @@ pub struct Clip {
     pub ms: u64,
 }
 
-// Flood-fill pure black background from the image edges and soften/defringe the 2px rim.
-// Used for `call_idle`, whose light and dark variants are independently animated.
-fn matte_dark_bg(img: &mut RgbaImage) {
-    let w = img.width() as usize;
-    let h = img.height() as usize;
+fn flood_bg_distance(w: usize, h: usize, is_bg: impl Fn(usize, usize) -> bool) -> Vec<u8> {
     let mut bg = vec![false; w * h];
     let mut queue = VecDeque::new();
-
-    let is_black = |img: &RgbaImage, x: usize, y: usize| -> bool {
-        let [r, g, b, _] = img.get_pixel(x as u32, y as u32).0;
-        r.max(g).max(b) <= 18
-    };
-
     for x in 0..w {
         for y in [0, h - 1] {
-            if is_black(img, x, y) && !bg[y * w + x] {
+            if is_bg(x, y) && !bg[y * w + x] {
                 bg[y * w + x] = true;
                 queue.push_back((x, y));
             }
@@ -107,13 +101,12 @@ fn matte_dark_bg(img: &mut RgbaImage) {
     }
     for y in 0..h {
         for x in [0, w - 1] {
-            if is_black(img, x, y) && !bg[y * w + x] {
+            if is_bg(x, y) && !bg[y * w + x] {
                 bg[y * w + x] = true;
                 queue.push_back((x, y));
             }
         }
     }
-
     while let Some((x, y)) = queue.pop_front() {
         let neighbors = [
             (x.wrapping_sub(1), y),
@@ -122,14 +115,12 @@ fn matte_dark_bg(img: &mut RgbaImage) {
             (x, y + 1),
         ];
         for (nx, ny) in neighbors {
-            if nx < w && ny < h && !bg[ny * w + nx] && is_black(img, nx, ny) {
+            if nx < w && ny < h && !bg[ny * w + nx] && is_bg(nx, ny) {
                 bg[ny * w + nx] = true;
                 queue.push_back((nx, ny));
             }
         }
     }
-
-    // Distance from background (0 = bg, 1..=2 = rim, 3 = solid interior).
     let mut dist = vec![3u8; w * h];
     for i in 0..w * h {
         if bg[i] {
@@ -154,11 +145,20 @@ fn matte_dark_bg(img: &mut RgbaImage) {
             }
         }
     }
+    dist
+}
 
+// Flood-fill pure black background from the image edges and soften/defringe the 2px rim.
+fn matte_dark_bg(img: &mut RgbaImage) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let dist = flood_bg_distance(w, h, |x, y| {
+        let [r, g, b, _] = img.get_pixel(x as u32, y as u32).0;
+        r.max(g).max(b) <= 18
+    });
     for y in 0..h {
         for x in 0..w {
-            let idx = y * w + x;
-            let d = dist[idx];
+            let d = dist[y * w + x];
             let p = img.get_pixel_mut(x as u32, y as u32);
             if d == 0 {
                 p.0 = [0, 0, 0, 0];
@@ -182,6 +182,96 @@ fn matte_dark_bg(img: &mut RgbaImage) {
     }
 }
 
+// Flood-fill pure white background from the image edges and soften/defringe the 2px rim.
+fn matte_light_bg(img: &mut RgbaImage) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let dist = flood_bg_distance(w, h, |x, y| {
+        let [r, g, b, _] = img.get_pixel(x as u32, y as u32).0;
+        r.min(g).min(b) >= 238
+    });
+    for y in 0..h {
+        for x in 0..w {
+            let d = dist[y * w + x];
+            let p = img.get_pixel_mut(x as u32, y as u32);
+            if d == 0 {
+                p.0 = [0, 0, 0, 0];
+            } else if d <= 2 {
+                let ink = 255 - p.0[0].min(p.0[1]).min(p.0[2]) as i32;
+                let ramp = if d == 1 { 72 } else { 44 };
+                let a = ((ink - 8) * 255 / ramp).clamp(0, 255);
+                if a < 10 {
+                    p.0 = [0, 0, 0, 0];
+                } else {
+                    let af = (a as f32 / 255.0).max(0.28);
+                    for i in 0..3 {
+                        let unmixed = (p.0[i] as f32 - 255.0 * (1.0 - af)) / af;
+                        p.0[i] = unmixed.clamp(0.0, 255.0).round() as u8;
+                    }
+                    p.0[3] = a as u8;
+                }
+            } else {
+                p.0[3] = 255;
+            }
+        }
+    }
+}
+
+fn non_transparent_bounds(img: &RgbaImage, alpha_min: u8) -> Option<(u32, u32, u32, u32)> {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p.0[3] >= alpha_min {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if min_x <= max_x && min_y <= max_y {
+        Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    } else {
+        None
+    }
+}
+
+fn fit_full_body(img: &RgbaImage, bounds: (u32, u32, u32, u32), edge: u32, filter: FilterType) -> RgbaImage {
+    let (bx, by, bw, bh) = bounds;
+    let scale = ((edge as f32 * FULL_BODY_HEIGHT_RATIO) / bh as f32)
+        .min((edge as f32 * 0.96) / bw as f32);
+    let rw = ((bw as f32 * scale).round() as u32).clamp(1, edge);
+    let rh = ((bh as f32 * scale).round() as u32).clamp(1, edge);
+    let dst_x = (edge - rw) / 2;
+    let bottom_margin = (edge as f32 * FULL_BODY_BOTTOM_RATIO).round() as u32;
+    let dst_y = edge.saturating_sub(rh + bottom_margin);
+    let cropped = crop_imm(img, bx, by, bw, bh).to_image();
+    let scaled = resize(&cropped, rw, rh, filter);
+    let mut canvas = RgbaImage::new(edge, edge);
+    overlay(&mut canvas, &scaled, dst_x as i64, dst_y as i64);
+    canvas
+}
+
+fn fit_closeup(img: &RgbaImage, edge: u32, scale: f32, fade_bottom_px: u32) -> RgbaImage {
+    let size = ((edge as f32 * scale).round() as u32).clamp(1, edge);
+    let mut scaled = resize(img, size, size, FilterType::Triangle);
+    if fade_bottom_px > 0 {
+        let fade = fade_bottom_px.min(size);
+        let start_y = size - fade;
+        for y in start_y..size {
+            let t = (size - 1 - y) as f32 / fade as f32;
+            let factor = t * t * (3.0 - 2.0 * t); // smoothstep fade to transparent at bottom cut
+            for x in 0..size {
+                let p = scaled.get_pixel_mut(x, y);
+                p.0[3] = (p.0[3] as f32 * factor).round() as u8;
+            }
+        }
+    }
+    let mut canvas = RgbaImage::new(edge, edge);
+    let dst_x = (edge - size) / 2;
+    let dst_y = edge - size;
+    overlay(&mut canvas, &scaled, dst_x as i64, dst_y as i64);
+    canvas
+}
+
 fn measure_bounds_dark(dark_path: &Path) -> Result<(u32, u32, u32, u32)> {
     let dark = Reader::open(dark_path)?;
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
@@ -189,40 +279,25 @@ fn measure_bounds_dark(dark_path: &Path) -> Result<(u32, u32, u32, u32)> {
     while let Some((_, mut d)) = dark.next()? {
         if count % 4 == 0 {
             matte_dark_bg(&mut d);
-            for (x, y, p) in d.enumerate_pixels() {
-                if p.0[3] >= 32 {
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                }
+            if let Some((x0, y0, bw, bh)) = non_transparent_bounds(&d, 40) {
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x0 + bw - 1);
+                max_y = max_y.max(y0 + bh - 1);
             }
         }
         count += 1;
         ensure!(count <= 600, "video length");
     }
     if min_x <= max_x && min_y <= max_y {
-        let pad_x = ((max_x - min_x + 1) / 32).max(4);
-        let pad_y = ((max_y - min_y + 1) / 32).max(4);
-        let x0 = min_x.saturating_sub(pad_x);
-        let y0 = min_y.saturating_sub(pad_y);
-        let x1 = (max_x + pad_x).min(dark.w - 1);
-        let y1 = (max_y + pad_y).min(dark.h - 1);
-        Ok((x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+        Ok((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
     } else {
         Ok((0, 0, dark.w, dark.h))
     }
 }
 
 fn decode_dark_only(dark_path: &Path, edge: u32) -> Result<Clip> {
-    let (bx, by, bw, bh) = measure_bounds_dark(dark_path)?;
-    let scale = ((edge as f32 * 0.90) / bh as f32).min((edge as f32 * 0.92) / bw as f32);
-    let rw = ((bw as f32 * scale).round() as u32).clamp(1, edge);
-    let rh = ((bh as f32 * scale).round() as u32).clamp(1, edge);
-    let dst_x = (edge - rw) / 2;
-    let bottom_margin = (edge / 32).max(4);
-    let dst_y = edge.saturating_sub(rh + bottom_margin);
-
+    let bounds = measure_bounds_dark(dark_path)?;
     let dark = Reader::open(dark_path)?;
     let mut frames = Vec::new();
     let mut first = None;
@@ -232,11 +307,7 @@ fn decode_dark_only(dark_path: &Path, edge: u32) -> Result<Clip> {
             first = Some(time);
         }
         matte_dark_bg(&mut d);
-        let cropped = crop_imm(&d, bx, by, bw, bh).to_image();
-        let scaled = resize(&cropped, rw, rh, FilterType::Triangle);
-        let mut canvas = RgbaImage::new(edge, edge);
-        overlay(&mut canvas, &scaled, dst_x as i64, dst_y as i64);
-        frames.push(canvas);
+        frames.push(fit_full_body(&d, bounds, edge, FilterType::Triangle));
         last = time;
         ensure!(frames.len() <= 600, "video length");
     }
@@ -253,6 +324,14 @@ pub fn decode(dir: &Path, name: &str, edge: u32) -> Result<Clip> {
         return decode_dark_only(&dark_path, edge);
     }
 
+    // Normalize close-up variants so face/head scale matches full-body motions.
+    let closeup = match name {
+        "idle" => Some((0.80f32, 14u32)),
+        "milestone_level_up" => Some((0.90f32, 14u32)),
+        "working" => Some((0.95f32, 0u32)),
+        _ => None,
+    };
+
     let light = Reader::open(&light_path)?;
     let dark = Reader::open(&dark_path)?;
     let mut frames = Vec::new();
@@ -267,7 +346,12 @@ pub fn decode(dir: &Path, name: &str, edge: u32) -> Result<Clip> {
             first = Some(time);
         }
         matte(&mut l, &d)?;
-        frames.push(resize(&l, edge, edge, FilterType::Triangle));
+        let frame = if let Some((scale, fade)) = closeup {
+            fit_closeup(&l, edge, scale, fade)
+        } else {
+            resize(&l, edge, edge, FilterType::Triangle)
+        };
+        frames.push(frame);
         last = time;
         ensure!(frames.len() <= 600, "video length");
     }
@@ -275,4 +359,44 @@ pub fn decode(dir: &Path, name: &str, edge: u32) -> Result<Clip> {
     let span = (last - first.unwrap_or(0)).max(1) as u64;
     let ms = (span / 10000 / (frames.len() - 1) as u64).clamp(10, 160);
     Ok(Clip { frames, ms })
+}
+
+/// Load a custom still image from `%LOCALAPPDATA%\Muse-Desktop\custom\{name}.{png,webp,jpg,jpeg}`.
+/// Automatically removes solid white or black backgrounds and aligns full-body height & feet.
+pub fn load_custom_still(name: &str, edge: u32) -> Option<RgbaImage> {
+    let dir = account::directory().ok()?.join("custom");
+    let path = ["png", "webp", "jpg", "jpeg"]
+        .into_iter()
+        .map(|ext| dir.join(format!("{name}.{ext}")))
+        .find(|p| p.exists())?;
+    let mut img = image::open(path).ok()?.to_rgba8();
+    // Pre-downscale very large images so flood-fill is instant and anti-aliasing stays clean.
+    if img.width() > 640 || img.height() > 640 {
+        let scale = 640.0 / img.width().max(img.height()) as f32;
+        let nw = (img.width() as f32 * scale).round().max(1.0) as u32;
+        let nh = (img.height() as f32 * scale).round().max(1.0) as u32;
+        img = resize(&img, nw, nh, FilterType::Lanczos3);
+    }
+    let (w, h) = img.dimensions();
+    let corners = [
+        img.get_pixel(0, 0).0,
+        img.get_pixel(w - 1, 0).0,
+        img.get_pixel(0, h - 1).0,
+        img.get_pixel(w - 1, h - 1).0,
+    ];
+    let opaque_corners = corners.iter().all(|c| c[3] >= 250);
+    if opaque_corners {
+        let avg_luma: u32 = corners
+            .iter()
+            .map(|c| (c[0] as u32 + c[1] as u32 + c[2] as u32) / 3)
+            .sum::<u32>()
+            / 4;
+        if avg_luma >= 200 {
+            matte_light_bg(&mut img);
+        } else if avg_luma <= 55 {
+            matte_dark_bg(&mut img);
+        }
+    }
+    let bounds = non_transparent_bounds(&img, 32).unwrap_or((0, 0, w, h));
+    Some(fit_full_body(&img, bounds, edge, FilterType::Lanczos3))
 }

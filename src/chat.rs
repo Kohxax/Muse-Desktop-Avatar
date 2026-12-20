@@ -23,8 +23,11 @@ fn message(session: &str, event: &Value, seen: &mut VecDeque<(String, String)>) 
         return None;
     }
     match event["event"].as_str()? {
-        "delta.message_start" => return Some(Event::Working),
+        "delta.message_start" | "delta.text_append" | "delta.tool_start" | "delta.thinking" => {
+            return Some(Event::Working);
+        }
         "delta.message_done" | "message.assistant" => {}
+        ev if ev.starts_with("delta.") => return Some(Event::Working),
         _ => return None,
     }
     if p["display_text_ready"] == false {
