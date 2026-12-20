@@ -844,7 +844,7 @@ pub fn run() -> Result<()> {
                                             let dx = (target.x - pos.x) as f32;
                                             let dy = (target.y - pos.y) as f32;
                                             let dist = (dx * dx + dy * dy).sqrt();
-                                            let speed = (dist / 1.8).clamp(95.0, 260.0);
+                                            let speed = 88.0f32;
                                             let dir_sign = if dx >= 0.0 { 1.0 } else { -1.0 };
                                             walk_x = pos.x as f32;
                                             walk_y = pos.y as f32;
@@ -856,7 +856,7 @@ pub fn run() -> Result<()> {
                                                     dir: dir_sign,
                                                     speed,
                                                 },
-                                                (dist / speed + 0.6).clamp(1.2, 5.0),
+                                                (dist / speed + 3.0).clamp(2.0, 45.0),
                                                 &mut state_began,
                                                 &mut state_duration,
                                                 &mut transition,
@@ -910,12 +910,13 @@ pub fn run() -> Result<()> {
                                                 };
                                             }
                                             let dir_sign = if target >= walk_x { 1.0 } else { -1.0 };
+                                            let dur = ((target - walk_x).abs() / 46.0 + 2.0).clamp(2.0, 15.0);
                                             (
                                                 Life::Stroll {
                                                     target_x: target,
                                                     dir: dir_sign,
                                                 },
-                                                6.0,
+                                                dur,
                                             )
                                         } else {
                                             (Life::Peek, 4.8)
@@ -934,20 +935,24 @@ pub fn run() -> Result<()> {
                                 }
                             }
                             Life::Stroll { target_x, dir } => {
-                                let step = 36.0 * dt;
+                                let phase = state_secs * 5.6;
+                                let stride = 0.45 + 1.10 * phase.sin().powi(2);
+                                let step = 46.0 * stride * dt;
                                 let diff = target_x - walk_x;
                                 if diff.abs() <= step || state_secs >= state_duration || !autonomy {
-                                    walk_x = target_x;
-                                    pos.x = walk_x.round() as i32;
-                                    SetWindowPos(
-                                        hwnd,
-                                        HWND_TOP,
-                                        pos.x,
-                                        pos.y,
-                                        0,
-                                        0,
-                                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                                    );
+                                    if diff.abs() <= step {
+                                        walk_x = target_x;
+                                        pos.x = walk_x.round() as i32;
+                                        SetWindowPos(
+                                            hwnd,
+                                            HWND_TOP,
+                                            pos.x,
+                                            pos.y,
+                                            0,
+                                            0,
+                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                        );
+                                    }
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
@@ -982,25 +987,29 @@ pub fn run() -> Result<()> {
                                 speed,
                                 ..
                             } => {
+                                let phase = state_secs * 8.2;
+                                let stride = 0.45 + 1.10 * phase.sin().powi(2);
                                 let dx = target_x - walk_x;
                                 let dy = target_y - walk_y;
                                 let dist = (dx * dx + dy * dy).sqrt();
-                                let step = speed * dt;
+                                let step = speed * stride * dt;
                                 if dist <= step || state_secs >= state_duration || !autonomy {
-                                    walk_x = target_x;
-                                    walk_y = target_y;
-                                    pos.x = walk_x.round() as i32;
-                                    pos.y = walk_y.round() as i32;
+                                    if dist <= step {
+                                        walk_x = target_x;
+                                        walk_y = target_y;
+                                        pos.x = walk_x.round() as i32;
+                                        pos.y = walk_y.round() as i32;
+                                        SetWindowPos(
+                                            hwnd,
+                                            HWND_TOP,
+                                            pos.x,
+                                            pos.y,
+                                            0,
+                                            0,
+                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                        );
+                                    }
                                     anchor = pos;
-                                    SetWindowPos(
-                                        hwnd,
-                                        HWND_TOP,
-                                        pos.x,
-                                        pos.y,
-                                        0,
-                                        0,
-                                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                                    );
                                     scale_y.vel -= 1.4;
                                     evade_cooldown = Instant::now();
                                     switch_life(
@@ -1177,14 +1186,20 @@ pub fn run() -> Result<()> {
                     let mut extra_sy = 0.0f32;
                     match life {
                         Life::Stroll { dir, .. } => {
-                            let phase = state_secs * 9.5;
-                            extra_y = -phase.sin().abs() * 5.5;
-                            extra_tilt = dir * 0.035 + phase.sin() * 0.04;
+                            let phase = state_secs * 5.6;
+                            let lift = phase.sin().abs();
+                            let land = (1.0 - lift).powi(2);
+                            extra_y = -lift * 7.0;
+                            extra_tilt = phase.sin() * 0.105 + dir * 0.03;
+                            extra_sy = -land * 0.05;
                         }
                         Life::Evade { dir, .. } => {
-                            let phase = state_secs * 13.0;
-                            extra_y = -phase.sin().abs() * 6.5;
-                            extra_tilt = dir * 0.055 + phase.sin() * 0.05;
+                            let phase = state_secs * 8.2;
+                            let lift = phase.sin().abs();
+                            let land = (1.0 - lift).powi(2);
+                            extra_y = -lift * 8.0;
+                            extra_tilt = phase.sin() * 0.12 + dir * 0.04;
+                            extra_sy = -land * 0.055;
                         }
                         Life::Dozing => {
                             // Slow peaceful breathing + sleepy sway.
