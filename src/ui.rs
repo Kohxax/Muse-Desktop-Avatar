@@ -409,13 +409,10 @@ enum Life {
 impl Life {
     fn motion(self) -> usize {
         match self {
-            Life::Greeting | Life::NoticeReply | Life::ReactPet => WAKING,
-            Life::Idle
-            | Life::Stroll { .. }
-            | Life::Evade { .. }
-            | Life::Hop { .. }
-            | Life::Dozing
-            | Life::ReactPoke => CALL_IDLE,
+            Life::Greeting | Life::NoticeReply | Life::ReactPet | Life::Hop { .. } => WAKING,
+            Life::Idle | Life::Stroll { .. } | Life::Evade { .. } | Life::Dozing | Life::ReactPoke => {
+                CALL_IDLE
+            }
             Life::Playing => MAKING,
             Life::WorkingRemote => WORKING,
             Life::Peek | Life::ReactPokeMulti => IDLE,
@@ -1284,7 +1281,25 @@ pub fn run() -> Result<()> {
 
                     // 7. Resolve video/still frame & crossfade.
                     let speed = if life == Life::Dozing { 0.55 } else { 1.0 };
-                    let elapsed_ms = (state_began.elapsed().as_millis() as f32 * speed) as u64;
+                    let elapsed_ms = if let Life::Hop { hops, .. } = life {
+                        // Sync `waking` arm raise (0ms = arms up, 1800ms = arms down) with each hop arc.
+                        let cycle = 0.78f32;
+                        let idx = (state_secs / cycle).floor() as u8;
+                        if idx < hops {
+                            let t = (state_secs % cycle) / cycle;
+                            let lift = if (0.22..0.78).contains(&t) {
+                                let u = (t - 0.22) / 0.56;
+                                (4.0 * u * (1.0 - u)).powf(0.75)
+                            } else {
+                                0.0
+                            };
+                            ((1.0 - lift) * 1800.0).round() as u64
+                        } else {
+                            1800
+                        }
+                    } else {
+                        (state_began.elapsed().as_millis() as f32 * speed) as u64
+                    };
                     let ping_pong = life == Life::NoticeReply && elapsed_ms >= 1400;
                     let (frame, stamp) = resolve_frame(
                         &clips,
