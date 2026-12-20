@@ -1,6 +1,7 @@
 use crate::{
     avatar::{self, CALL_IDLE, CELEBRATE, IDLE, MAKING, MOTIONS, WAKING, WORKING},
     chat::{self, Event},
+    dodge,
     render::*,
     video::{self, Clip},
 };
@@ -33,6 +34,7 @@ const TOGGLE_TOPMOST: u32 = WM_APP + 6;
 const TOGGLE_AUTONOMY: u32 = WM_APP + 7;
 const TOGGLE_SLEEP: u32 = WM_APP + 8;
 const TOGGLE_STARTUP: u32 = WM_APP + 9;
+const TOGGLE_CROSS_MONITOR: u32 = WM_APP + 10;
 
 const RUN_SUBKEY: windows_sys::core::PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -210,7 +212,15 @@ fn set_startup(enable: bool) -> bool {
     }
 }
 
-fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool, sleeping: bool, startup: bool) {
+fn context(
+    hwnd: HWND,
+    visible: bool,
+    topmost: bool,
+    autonomy: bool,
+    cross_monitor: bool,
+    sleeping: bool,
+    startup: bool,
+) {
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(
@@ -236,6 +246,17 @@ fn context(hwnd: HWND, visible: bool, topmost: bool, autonomy: bool, sleeping: b
             MF_STRING | if autonomy { MF_CHECKED } else { MF_UNCHECKED },
             TOGGLE_AUTONOMY as _,
             w!("気ままに動く"),
+        );
+        AppendMenuW(
+            menu,
+            (if autonomy { MF_STRING } else { MF_GRAYED })
+                | if cross_monitor {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            TOGGLE_CROSS_MONITOR as _,
+            w!("他モニターにも移動"),
         );
         AppendMenuW(
             menu,
@@ -319,6 +340,7 @@ enum Life {
     Greeting,
     Idle,
     Stroll { target_x: f32, dir: f32 },
+    Evade { target_x: f32, target_y: f32, dir: f32, speed: f32 },
     Playing,
     Peek,
     Dozing,
@@ -334,7 +356,11 @@ impl Life {
     fn motion(self) -> usize {
         match self {
             Life::Greeting | Life::NoticeReply | Life::ReactPet => WAKING,
-            Life::Idle | Life::Stroll { .. } | Life::Dozing | Life::ReactPoke => CALL_IDLE,
+            Life::Idle
+            | Life::Stroll { .. }
+            | Life::Evade { .. }
+            | Life::Dozing
+            | Life::ReactPoke => CALL_IDLE,
             Life::Playing => MAKING,
             Life::WorkingRemote => WORKING,
             Life::Peek | Life::ReactPokeMulti => IDLE,
@@ -503,6 +529,7 @@ pub fn run() -> Result<()> {
         let mut pos = load_position().unwrap_or_else(home);
         let mut anchor = pos;
         let mut walk_x = pos.x as f32;
+        let mut walk_y = pos.y as f32;
         surface.paint(hwnd, pos, &still, None, Pose::default(), &[])?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
@@ -530,9 +557,13 @@ pub fn run() -> Result<()> {
         let mut rng = Rng::new();
         let mut topmost = false;
         let mut autonomy = true;
+        let mut cross_monitor = false;
         let mut visible = true;
         let mut dirty = true;
         let mut drag: Option<(POINT, POINT, POINT, bool)> = None;
+        let mut dodge_check = Instant::now();
+        let mut occluded_since: Option<Instant> = None;
+        let mut evade_cooldown = Instant::now() - Duration::from_secs(10);
 
         let mut life = Life::Greeting;
         let mut state_began = Instant::now();
@@ -696,6 +727,103 @@ pub fn run() -> Result<()> {
                     // 4. Autonomous life state machine (no local working; working is remote-only).
                     let is_dragging = drag.as_ref().is_some_and(|d| d.3);
                     let state_secs = state_began.elapsed().as_secs_f32();
+
+                    // Check if a foreground window is covering the mascot and step aside if needed.
+                    if autonomy
+                        && !topmost
+                        && !is_dragging
+                        && matches!(life, Life::Idle | Life::Stroll { .. } | Life::Playing)
+                        && evade_cooldown.elapsed() >= Duration::from_secs(8)
+                        && dodge_check.elapsed() >= Duration::from_millis(350)
+                    {
+                        dodge_check = Instant::now();
+                        if !dodge::left_button_down() {
+                            let blockers = dodge::front_blockers(hwnd);
+                            if dodge::is_occluded(pos, &blockers) {
+                                let since = *occluded_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(1800) {
+                                    let mon = monitor_info(POINT {
+                                        x: pos.x + WIDTH / 2,
+                                        y: pos.y + TOP + EDGE / 2,
+                                    })
+                                    .rcMonitor;
+                                    if let Some((target, is_cross)) =
+                                        dodge::find_evade_target(pos, mon, &blockers, cross_monitor)
+                                    {
+                                        occluded_since = None;
+                                        evade_cooldown = Instant::now();
+                                        if is_cross {
+                                            // Hop gently onto the clear bottom spot of another monitor.
+                                            pos = target;
+                                            anchor = pos;
+                                            walk_x = pos.x as f32;
+                                            walk_y = pos.y as f32;
+                                            SetWindowPos(
+                                                hwnd,
+                                                HWND_TOP,
+                                                pos.x,
+                                                pos.y,
+                                                0,
+                                                0,
+                                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                            );
+                                            scale_y.vel -= 2.4;
+                                            offset_y.vel -= 65.0;
+                                            spawn_particle(
+                                                &mut particles,
+                                                ParticleKind::Sparkle,
+                                                WIDTH as f32 * 0.5,
+                                                TOP as f32 + 18.0,
+                                                &mut rng,
+                                            );
+                                            switch_life(
+                                                &mut life,
+                                                Life::Idle,
+                                                rng.range(14.0, 26.0),
+                                                &mut state_began,
+                                                &mut state_duration,
+                                                &mut transition,
+                                                &last_drawn,
+                                                &mut dirty,
+                                            );
+                                        } else {
+                                            let dx = (target.x - pos.x) as f32;
+                                            let dy = (target.y - pos.y) as f32;
+                                            let dist = (dx * dx + dy * dy).sqrt();
+                                            let speed = (dist / 1.8).clamp(95.0, 260.0);
+                                            let dir_sign = if dx >= 0.0 { 1.0 } else { -1.0 };
+                                            walk_x = pos.x as f32;
+                                            walk_y = pos.y as f32;
+                                            switch_life(
+                                                &mut life,
+                                                Life::Evade {
+                                                    target_x: target.x as f32,
+                                                    target_y: target.y as f32,
+                                                    dir: dir_sign,
+                                                    speed,
+                                                },
+                                                (dist / speed + 0.6).clamp(1.2, 5.0),
+                                                &mut state_began,
+                                                &mut state_duration,
+                                                &mut transition,
+                                                &last_drawn,
+                                                &mut dirty,
+                                            );
+                                        }
+                                    } else {
+                                        // Whole bottom line is covered; stay put quietly for a bit.
+                                        occluded_since = None;
+                                        evade_cooldown = Instant::now() - Duration::from_secs(4);
+                                    }
+                                }
+                            } else {
+                                occluded_since = None;
+                            }
+                        }
+                    } else if !matches!(life, Life::Idle | Life::Stroll { .. } | Life::Playing) {
+                        occluded_since = None;
+                    }
+
                     if !is_dragging {
                         match life {
                             Life::Idle => {
@@ -781,6 +909,64 @@ pub fn run() -> Result<()> {
                                     let nx = walk_x.round() as i32;
                                     if nx != pos.x {
                                         pos.x = nx;
+                                        SetWindowPos(
+                                            hwnd,
+                                            HWND_TOP,
+                                            pos.x,
+                                            pos.y,
+                                            0,
+                                            0,
+                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                        );
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                            Life::Evade {
+                                target_x,
+                                target_y,
+                                speed,
+                                ..
+                            } => {
+                                let dx = target_x - walk_x;
+                                let dy = target_y - walk_y;
+                                let dist = (dx * dx + dy * dy).sqrt();
+                                let step = speed * dt;
+                                if dist <= step || state_secs >= state_duration || !autonomy {
+                                    walk_x = target_x;
+                                    walk_y = target_y;
+                                    pos.x = walk_x.round() as i32;
+                                    pos.y = walk_y.round() as i32;
+                                    anchor = pos;
+                                    SetWindowPos(
+                                        hwnd,
+                                        HWND_TOP,
+                                        pos.x,
+                                        pos.y,
+                                        0,
+                                        0,
+                                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                    );
+                                    scale_y.vel -= 1.4;
+                                    evade_cooldown = Instant::now();
+                                    switch_life(
+                                        &mut life,
+                                        Life::Idle,
+                                        rng.range(14.0, 28.0),
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut transition,
+                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                } else {
+                                    walk_x += (dx / dist) * step;
+                                    walk_y += (dy / dist) * step;
+                                    let nx = walk_x.round() as i32;
+                                    let ny = walk_y.round() as i32;
+                                    if nx != pos.x || ny != pos.y {
+                                        pos.x = nx;
+                                        pos.y = ny;
                                         SetWindowPos(
                                             hwnd,
                                             HWND_TOP,
@@ -941,6 +1127,11 @@ pub fn run() -> Result<()> {
                             extra_y = -phase.sin().abs() * 5.5;
                             extra_tilt = dir * 0.035 + phase.sin() * 0.04;
                         }
+                        Life::Evade { dir, .. } => {
+                            let phase = state_secs * 13.0;
+                            extra_y = -phase.sin().abs() * 6.5;
+                            extra_tilt = dir * 0.055 + phase.sin() * 0.05;
+                        }
                         Life::Dozing => {
                             // Slow peaceful breathing + sleepy sway.
                             extra_sy = (state_secs * 1.35).sin() * 0.018;
@@ -1025,7 +1216,10 @@ pub fn run() -> Result<()> {
                         if dx.abs() + dy.abs() > 5 || *moved {
                             if !*moved {
                                 *moved = true;
-                                if matches!(life, Life::Stroll { .. } | Life::Dozing) {
+                                if matches!(
+                                    life,
+                                    Life::Stroll { .. } | Life::Evade { .. } | Life::Dozing
+                                ) {
                                     switch_life(
                                         &mut life,
                                         Life::Idle,
@@ -1045,6 +1239,7 @@ pub fn run() -> Result<()> {
                                 y: origin.y + dy,
                             });
                             walk_x = pos.x as f32;
+                            walk_y = pos.y as f32;
                             SetWindowPos(
                                 hwnd,
                                 HWND_TOP,
@@ -1181,7 +1376,10 @@ pub fn run() -> Result<()> {
                         if moved {
                             anchor = pos;
                             walk_x = pos.x as f32;
+                            walk_y = pos.y as f32;
                             save_position(pos);
+                            evade_cooldown = Instant::now();
+                            occluded_since = None;
                             scale_y.vel -= 2.8;
                             offset_y.vel += 40.0;
                             dirty = true;
@@ -1235,9 +1433,13 @@ pub fn run() -> Result<()> {
                     visible,
                     topmost,
                     autonomy,
+                    cross_monitor,
                     life == Life::Dozing,
                     startup_enabled(),
                 ),
+                TOGGLE_CROSS_MONITOR => {
+                    cross_monitor = !cross_monitor;
+                }
                 TOGGLE_STARTUP => {
                     let enable = !startup_enabled();
                     let _ = set_startup(enable);
@@ -1285,8 +1487,12 @@ pub fn run() -> Result<()> {
                 }
                 TOGGLE_AUTONOMY => {
                     autonomy = !autonomy;
+                    occluded_since = None;
                     if !autonomy
-                        && matches!(life, Life::Stroll { .. } | Life::Playing | Life::Peek)
+                        && matches!(
+                            life,
+                            Life::Stroll { .. } | Life::Evade { .. } | Life::Playing | Life::Peek
+                        )
                     {
                         switch_life(
                             &mut life,
@@ -1305,6 +1511,9 @@ pub fn run() -> Result<()> {
                         pos = home();
                         anchor = pos;
                         walk_x = pos.x as f32;
+                        walk_y = pos.y as f32;
+                        evade_cooldown = Instant::now();
+                        occluded_since = None;
                         visible = true;
                         save_position(pos);
                     } else {

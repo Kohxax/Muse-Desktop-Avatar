@@ -4,6 +4,7 @@ mod avatar;
 mod bluetooth;
 mod chat;
 mod client;
+mod dodge;
 mod render;
 mod ui;
 mod video;
