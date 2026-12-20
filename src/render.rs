@@ -116,6 +116,22 @@ fn sample_bilinear(img: &RgbaImage, fx: f32, fy: f32) -> [f32; 4] {
     out
 }
 
+fn sd_heart(px: f32, py: f32) -> f32 {
+    let x = px.abs();
+    let y = py;
+    if y + x > 1.0 {
+        let dx = x - 0.25;
+        let dy = y - 0.75;
+        (dx * dx + dy * dy).sqrt() - std::f32::consts::FRAC_1_SQRT_2 * 0.5
+    } else {
+        let d1 = x * x + (y - 1.0) * (y - 1.0);
+        let m = 0.5 * (x + y).max(0.0);
+        let d2 = (x - m) * (x - m) + (y - m) * (y - m);
+        let d = d1.min(d2).sqrt();
+        if x - y > 0.0 { d } else { -d }
+    }
+}
+
 fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let pax = px - ax;
     let pay = py - ay;
@@ -187,13 +203,14 @@ fn draw_particle(pixels: &mut [u32], p: &Particle) {
             let nx = (x as f32 + 0.5 - cx) / r;
             let (cov, col) = match p.kind {
                 ParticleKind::Heart => {
-                    // Heart implicit curve: (x^2 + y^2 - 1)^3 - x^2 * y^3 <= 0 (with y flipped up)
-                    let hx = nx * 1.15;
-                    let hy = -ny * 1.15 + 0.18;
-                    let a = hx * hx + hy * hy - 0.72;
-                    let f = a * a * a - hx * hx * hy * hy * hy * 0.95;
-                    let cov = (0.5 - f * r * 0.42).clamp(0.0, 1.0);
-                    (cov, (255.0, 126.0, 168.0))
+                    let hx = nx * 0.78;
+                    let hy = 0.52 - ny * 0.78;
+                    let d = sd_heart(hx, hy) * (r / 0.78);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    // Subtle soft gradient so the heart looks plump and cute.
+                    let hi = (-ny * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let col = (255.0, 108.0 + hi * 38.0, 152.0 + hi * 28.0);
+                    (cov, col)
                 }
                 ParticleKind::Sparkle => {
                     let ax = nx.abs();
