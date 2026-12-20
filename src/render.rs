@@ -70,71 +70,46 @@ impl Surface {
         window: HWND,
         position: POINT,
         frame: &RgbaImage,
-        text: Option<&str>,
+        unread: usize,
         rise: i32,
     ) -> Result<()> {
         unsafe {
             let pixels = std::slice::from_raw_parts_mut(self.bits, (WIDTH * HEIGHT) as usize);
             pixels.fill(0);
-            if let Some(text) = text {
-                let old_font = SelectObject(self.dc, self.font);
-                let mut bounds = RECT {
-                    left: 18,
-                    top: 0,
-                    right: WIDTH - 18,
-                    bottom: 0,
-                };
-                let label: Vec<u16> = text.encode_utf16().take(512).collect();
-                let flags = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
-                let height = DrawTextW(
-                    self.dc,
-                    label.as_ptr(),
-                    label.len() as _,
-                    &mut bounds,
-                    flags | DT_CALCRECT,
-                )
-                .clamp(24, 86);
-                let bottom = TOP - 22;
-                let top = bottom - height - 24;
-                let brush = CreateSolidBrush(0x00fffafd);
-                let old_brush = SelectObject(self.dc, brush);
-                let old_pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
-                RoundRect(self.dc, 1, top, WIDTH - 1, bottom, 30, 30);
-                let mid = WIDTH / 2;
+            if unread > 0 {
+                let dc = self.dc;
+                let x = WIDTH / 2;
+                let y = TOP - 36 - rise;
+                let old_font = SelectObject(dc, self.font);
+                let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+                SetDCBrushColor(dc, 0x0096a2ff);
+                RoundRect(dc, x - 37, y - 19, x + 37, y + 19, 38, 38);
                 let points = [
-                    POINT {
-                        x: mid - 10,
-                        y: bottom - 1,
-                    },
-                    POINT {
-                        x: mid + 10,
-                        y: bottom - 1,
-                    },
-                    POINT {
-                        x: mid,
-                        y: bottom + 9,
-                    },
+                    POINT { x: x - 7, y: y + 16 },
+                    POINT { x: x + 7, y: y + 16 },
+                    POINT { x, y: y + 25 },
                 ];
-                Polygon(self.dc, points.as_ptr(), 3);
-                SetBkMode(self.dc, TRANSPARENT as i32);
-                SetTextColor(self.dc, 0x00382831);
-                let mut rect = RECT {
-                    left: 18,
-                    right: WIDTH - 18,
-                    top: top + 12,
-                    bottom: bottom - 10,
-                };
-                DrawTextW(
-                    self.dc,
-                    label.as_ptr(),
-                    label.len() as _,
-                    &mut rect,
-                    flags | DT_END_ELLIPSIS,
-                );
-                SelectObject(self.dc, old_font);
-                SelectObject(self.dc, old_pen);
-                SelectObject(self.dc, old_brush);
-                DeleteObject(brush);
+                Polygon(dc, points.as_ptr(), 3);
+                SetDCBrushColor(dc, 0x00ebf8ff);
+                RoundRect(dc, x - 35, y - 17, x + 35, y + 17, 34, 34);
+                SetDCBrushColor(dc, 0x007e75ed);
+                RoundRect(dc, x - 23, y - 8, x, y + 9, 5, 5);
+                SelectObject(dc, GetStockObject(DC_PEN));
+                SetDCPenColor(dc, 0x00ffffff);
+                MoveToEx(dc, x - 22, y - 6, null_mut());
+                LineTo(dc, x - 12, y + 1);
+                LineTo(dc, x - 1, y - 6);
+                SetBkMode(dc, TRANSPARENT as i32);
+                SetTextColor(dc, 0x00324058);
+                let count = if unread > 99 { "99+".into() } else { unread.to_string() };
+                let label: Vec<u16> = count.encode_utf16().collect();
+                let mut rect = RECT { left: x + 1, right: x + 31, top: y - 16, bottom: y + 16 };
+                DrawTextW(dc, label.as_ptr(), label.len() as _, &mut rect,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+                SelectObject(dc, old_font);
+                SelectObject(dc, old_pen);
+                SelectObject(dc, old_brush);
                 GdiFlush();
                 for px in &mut pixels[..(TOP * WIDTH) as usize] {
                     if *px != 0 {

@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use std::{
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     ptr::{null, null_mut},
     sync::mpsc,
@@ -351,7 +352,7 @@ pub fn run() -> Result<()> {
             .to_rgba8();
         let surface = Surface::new()?;
         let mut pos = position().unwrap_or_else(home);
-        surface.paint(hwnd, pos, &still, None, 0)?;
+        surface.paint(hwnd, pos, &still, 0, 0)?;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let mut tray = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as _,
@@ -377,9 +378,10 @@ pub fn run() -> Result<()> {
         let mut drag: Option<(POINT, POINT, bool)> = None;
         let mut motion = 0;
         let mut began = Instant::now();
-        let mut bubble = None;
-        let mut unread = false;
-        let mut note = String::new();
+        let mut unread = VecDeque::new();
+        let mut session = String::new();
+        let mut drafts = HashMap::new();
+        let mut main_message = String::new();
         let mut visible = true;
         let mut dirty = true;
         let mut previous = 0;
@@ -447,17 +449,11 @@ pub fn run() -> Result<()> {
                                     SetWindowTextW(editor.hwnd, w!("Muse — 送信できませんでした"));
                                 }
                             }
-                            Event::Reply(text) => {
-                                note = text;
-                                unread = true;
-                                bubble = Some(Instant::now());
+                            Event::Reply(source, text) => {
+                                unread.push_back((source, text));
                                 motion = 1;
                                 began = Instant::now();
                                 dirty = true;
-                                SetWindowTextW(
-                                    editor.history,
-                                    wide(&note.replace('\n', "\r\n")).as_ptr(),
-                                );
                             }
                             Event::Working => {
                                 motion = 3;
@@ -477,10 +473,6 @@ pub fn run() -> Result<()> {
                             began = Instant::now();
                         }
                     }
-                    if bubble.is_some_and(|t: Instant| t.elapsed().as_secs() >= 12) {
-                        bubble = None;
-                        dirty = true;
-                    }
                     if !visible {
                         continue;
                     }
@@ -493,16 +485,16 @@ pub fn run() -> Result<()> {
                     let clip = clips[motion].as_ref().or(clips[0].as_ref());
                     let index = clip.map_or(0, |v| (elapsed / v.ms) as usize % v.frames.len());
                     let stamp = motion * 1000 + index;
-                    if !dirty && previous == stamp && !unread {
+                    if !dirty && previous == stamp && unread.is_empty() {
                         continue;
                     }
                     let image = clip.map_or(&still, |c| &c.frames[index]);
-                    let rise = if unread && bubble.is_some() {
+                    let rise = if !unread.is_empty() {
                         ((elapsed as f32 / 180.).sin().max(0.) * 9.) as i32
                     } else {
                         0
                     };
-                    surface.paint(hwnd, pos, image, bubble.map(|_| note.as_str()), rise)?;
+                    surface.paint(hwnd, pos, image, unread.len(), rise)?;
                     previous = stamp;
                     dirty = false;
                 }
@@ -558,17 +550,10 @@ pub fn run() -> Result<()> {
                         }
                     }
                 }
-                ACTION => {
-                    if unread || bubble.is_some() {
-                        unread = false;
-                        bubble = None;
-                        dirty = true;
-                        editor.show(pos);
-                    } else {
-                        motion = 2;
-                        began = Instant::now();
-                        dirty = true;
-                    }
+                ACTION if unread.is_empty() => {
+                    motion = 2;
+                    began = Instant::now();
+                    dirty = true;
                 }
                 WM_RBUTTONUP | MENU => context(hwnd, visible, online, topmost),
                 TOGGLE_TOPMOST => {
@@ -599,15 +584,34 @@ pub fn run() -> Result<()> {
                     SetTimer(hwnd, 1, if visible { 21 } else { 500 }, None);
                     dirty = true;
                 }
-                REPLY => {
-                    unread = false;
-                    bubble = None;
-                    dirty = true;
+                ACTION | REPLY => {
+                    if !sending {
+                        let (source, text) = if action == ACTION {
+                            unread.pop_front().unwrap()
+                        } else {
+                            (String::new(), main_message.clone())
+                        };
+                        if source != session {
+                            drafts.insert(session, editor.text());
+                            session = source;
+                            let draft = drafts.remove(&session).unwrap_or_default();
+                            SetWindowTextW(editor.input, wide(&draft).as_ptr());
+                        }
+                        let title = if session.is_empty() {
+                            main_message = text.clone();
+                            String::from("Muse")
+                        } else {
+                            format!("Muse  ·  {session}")
+                        };
+                        SetWindowTextW(editor.hwnd, wide(&title).as_ptr());
+                        SetWindowTextW(editor.history, wide(&text.replace("\r\n", "\n").replace('\n', "\r\n")).as_ptr());
+                        dirty = true;
+                    }
                     editor.show(pos);
                 }
                 APPLY if online && !sending => {
                     let text = editor.text();
-                    if !text.is_empty() && input.send(text).is_ok() {
+                    if !text.is_empty() && input.send((session.clone(), text)).is_ok() {
                         sending = true;
                         EnableWindow(editor.send, 0);
                         EnableWindow(editor.input, 0);

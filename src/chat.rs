@@ -2,7 +2,7 @@ use crate::{avatar, client::Client, wire::Frame};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::mpsc::{Receiver, Sender},
     thread,
     time::{Duration, Instant},
@@ -10,12 +10,12 @@ use std::{
 
 pub enum Event {
     Online(bool),
-    Reply(String),
+    Reply(String, String),
     Working,
     Sent(bool),
 }
 
-fn message(event: &Value, seen: &mut VecDeque<String>) -> Option<Event> {
+fn message(session: &str, event: &Value, seen: &mut VecDeque<(String, String)>) -> Option<Event> {
     if event["type"] != "event" {
         return None;
     }
@@ -36,7 +36,7 @@ fn message(event: &Value, seen: &mut VecDeque<String>) -> Option<Event> {
         .or(event["message_id"].as_str())
         .or(p["id"].as_str())?
         .trim_start_matches("assistant-msg-");
-    if id.is_empty() || seen.iter().any(|v| v == id) {
+    if id.is_empty() || seen.iter().any(|(s, v)| s == session && v == id) {
         return None;
     }
     let t = &p["transcript"];
@@ -68,28 +68,42 @@ fn message(event: &Value, seen: &mut VecDeque<String>) -> Option<Event> {
     if seen.len() == 256 {
         seen.pop_front();
     }
-    seen.push_back(id.to_string());
-    Some(Event::Reply(text.replace('\0', "")))
+    seen.push_back((session.into(), id.into()));
+    Some(Event::Reply(session.into(), text.replace('\0', "")))
 }
 
 fn listen(
     c: &mut Client,
     tx: &Sender<Event>,
-    input: &Receiver<String>,
-    seen: &mut VecDeque<String>,
+    input: &Receiver<(String, String)>,
+    seen: &mut VecDeque<(String, String)>,
 ) -> Result<()> {
     let first = c.subscribe()?;
     let stream = first.id;
     let mut next = Some(first);
-    let mut buf = Vec::new();
+    let mut streams = HashMap::from([(stream, (String::new(), Vec::new()))]);
+    let path = crate::account::directory()?.join("sessions.txt");
+    if let Ok(list) = std::fs::read_to_string(path) {
+        for session in list.trim_start_matches('\u{feff}').lines().map(str::trim) {
+            if session.is_empty() || streams.values().any(|(s, _)| s == session) {
+                continue;
+            }
+            let body = serde_json::to_vec(&json!({"session_id": session}))?;
+            let id = c.send("/chat/subscribe", Some(body))?;
+            streams.insert(id, (session.into(), Vec::new()));
+        }
+    }
     let mut pending = None;
     let mut heartbeat = Instant::now();
     let start = Instant::now();
     tx.send(Event::Online(true))?;
     loop {
         if pending.is_none() {
-            if let Ok(text) = input.try_recv() {
-                let body = json!({"message":text,"device_id":c.node,"output_modality":"text"});
+            if let Ok((session, text)) = input.try_recv() {
+                let mut body = json!({"message":text,"device_id":c.node,"output_modality":"text"});
+                if !session.is_empty() {
+                    body["session_id"] = session.into();
+                }
                 pending = Some((
                     c.send("/chat/stream", Some(serde_json::to_vec(&body)?))?,
                     Instant::now(),
@@ -119,15 +133,20 @@ fn listen(
             chunk,
             ..
         } = frame;
-        if id != stream {
+        let Some((session, buf)) = streams.get_mut(&id) else {
             if pending.is_some_and(|(k, _)| id == k) {
                 let ok = response.is_some_and(|r| (200..300).contains(&r.status));
                 tx.send(Event::Sent(ok))?;
                 pending = None;
             }
             continue;
-        }
+        };
         let (data, end) = if let Some(r) = response {
+            if id != stream && !(200..300).contains(&r.status) {
+                eprintln!("サイドチャットの購読失敗: HTTP {}", r.status);
+                streams.remove(&id);
+                continue;
+            }
             (r.body, r.end)
         } else if let Some(part) = chunk {
             (part.body, part.end)
@@ -138,8 +157,8 @@ fn listen(
             ensure!(buf.len() + part.len() <= 262144, "イベントサイズ超過");
             buf.extend_from_slice(part);
             if part.ends_with(b"\n") || end {
-                if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-                    if let Some(ev) = message(&v, seen) {
+                if let Ok(v) = serde_json::from_slice::<Value>(buf) {
+                    if let Some(ev) = message(session, &v, seen) {
                         tx.send(ev)?
                     }
                 }
@@ -152,7 +171,7 @@ fn listen(
     }
 }
 
-pub fn run(tx: Sender<Event>, input: Receiver<String>) {
+pub fn run(tx: Sender<Event>, input: Receiver<(String, String)>) {
     let mut seen = VecDeque::new();
     let mut delay = 2;
     loop {
