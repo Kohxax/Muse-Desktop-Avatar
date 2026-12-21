@@ -109,9 +109,9 @@ unsafe extern "system" fn collect_monitors(
 fn body_rect(pos: POINT) -> RECT {
     let side_pad = (WIDTH - EDGE) / 2;
     RECT {
-        left: pos.x + side_pad + 14,
+        left: pos.x + side_pad + 36,
         top: pos.y + TOP + 14,
-        right: pos.x + side_pad + EDGE - 14,
+        right: pos.x + side_pad + EDGE - 36,
         bottom: pos.y + TOP + EDGE - 8,
     }
 }
@@ -165,23 +165,42 @@ pub fn is_occluded(pos: POINT, blockers: &[RECT]) -> bool {
     occluded_ratio(body_rect(pos), blockers) >= 0.25
 }
 
-fn find_clear_on_line(mon: RECT, y: i32, current: POINT, blockers: &[RECT]) -> Option<(POINT, i64)> {
+fn find_best_on_line(
+    mon: RECT,
+    y: i32,
+    current: POINT,
+    blockers: &[RECT],
+    max_ratio: f32,
+) -> Option<(POINT, u32, i64)> {
     let side_pad = (WIDTH - EDGE) / 2;
     let min_x = mon.left - side_pad;
     let max_x = (mon.right - WIDTH + side_pad).max(min_x);
-    let mut best: Option<(POINT, i64)> = None;
+    let mut best: Option<(POINT, u32, i64)> = None;
 
     let mut x = min_x;
     loop {
         let cand = POINT { x, y };
         let body = body_rect(cand);
-        let clear = blockers.iter().all(|b| overlap_area(body, *b) == 0);
-        if clear {
+        let ratio_pct = if max_ratio <= 0.0 {
+            if blockers.iter().all(|b| overlap_area(body, *b) == 0) {
+                Some(0)
+            } else {
+                None
+            }
+        } else {
+            let r = occluded_ratio(body, blockers);
+            if r <= max_ratio {
+                Some((r * 100.0).round() as u32)
+            } else {
+                None
+            }
+        };
+        if let Some(pct) = ratio_pct {
             let dx = (x - current.x) as i64;
             let dy = (y - current.y) as i64;
             let dist2 = dx * dx + dy * dy;
-            if best.is_none_or(|(_, d)| dist2 < d) {
-                best = Some((cand, dist2));
+            if best.is_none_or(|(_, bp, bd)| (pct, dist2) < (bp, bd)) {
+                best = Some((cand, pct, dist2));
             }
         }
         if x >= max_x {
@@ -192,14 +211,12 @@ fn find_clear_on_line(mon: RECT, y: i32, current: POINT, blockers: &[RECT]) -> O
     best
 }
 
-/// Find the nearest unobstructed full-body spot along the monitor bottom line.
-/// Returns `Some((target_point, is_cross_monitor))` if a clear spot exists.
-pub fn find_evade_target(
+fn find_on_current_monitor(
     current: POINT,
     current_mon: RECT,
     blockers: &[RECT],
-    allow_cross_monitor: bool,
-) -> Option<(POINT, bool)> {
+    max_ratio: f32,
+) -> Option<POINT> {
     let bottom_y = current_mon.bottom - TOP - EDGE + 8;
     // Prefer staying on the current monitor's bottom line (or current Y if already near bottom).
     let line_y = if (current.y - bottom_y).abs() <= 16 {
@@ -207,30 +224,28 @@ pub fn find_evade_target(
     } else {
         bottom_y
     };
-    if let Some((pt, _)) = find_clear_on_line(current_mon, line_y, current, blockers) {
-        return Some((pt, false));
+    if let Some((pt, _, _)) = find_best_on_line(current_mon, line_y, current, blockers, max_ratio) {
+        return Some(pt);
     }
     if line_y != bottom_y {
-        if let Some((pt, _)) = find_clear_on_line(current_mon, bottom_y, current, blockers) {
-            return Some((pt, false));
+        if let Some((pt, _, _)) =
+            find_best_on_line(current_mon, bottom_y, current, blockers, max_ratio)
+        {
+            return Some(pt);
         }
     }
+    None
+}
 
-    if !allow_cross_monitor {
-        return None;
-    }
-
-    let mut monitors: Vec<RECT> = Vec::new();
-    unsafe {
-        EnumDisplayMonitors(
-            null_mut(),
-            std::ptr::null(),
-            Some(collect_monitors),
-            (&mut monitors as *mut Vec<RECT>) as LPARAM,
-        );
-    }
-    let mut best_other: Option<(POINT, i64)> = None;
-    for mon in monitors {
+fn find_on_other_monitors(
+    current: POINT,
+    current_mon: RECT,
+    monitors: &[RECT],
+    blockers: &[RECT],
+    max_ratio: f32,
+) -> Option<POINT> {
+    let mut best_other: Option<(POINT, u32, i64)> = None;
+    for &mon in monitors {
         if mon.left == current_mon.left
             && mon.top == current_mon.top
             && mon.right == current_mon.right
@@ -239,11 +254,126 @@ pub fn find_evade_target(
             continue;
         }
         let y = mon.bottom - TOP - EDGE + 8;
-        if let Some((pt, dist2)) = find_clear_on_line(mon, y, current, blockers) {
-            if best_other.is_none_or(|(_, d)| dist2 < d) {
-                best_other = Some((pt, dist2));
+        if let Some((pt, pct, dist2)) = find_best_on_line(mon, y, current, blockers, max_ratio) {
+            if best_other.is_none_or(|(_, bp, bd)| (pct, dist2) < (bp, bd)) {
+                best_other = Some((pt, pct, dist2));
             }
         }
     }
-    best_other.map(|(pt, _)| (pt, true))
+    best_other.map(|(pt, _, _)| pt)
+}
+
+fn find_evade_target_with_monitors(
+    current: POINT,
+    current_mon: RECT,
+    monitors: &[RECT],
+    blockers: &[RECT],
+    allow_cross_monitor: bool,
+) -> Option<(POINT, bool)> {
+    // 1. Prefer a completely unobstructed spot on the current monitor.
+    if let Some(pt) = find_on_current_monitor(current, current_mon, blockers, 0.0) {
+        return Some((pt, false));
+    }
+    // 2. If cross-monitor is enabled, prefer a completely unobstructed spot on another monitor.
+    if allow_cross_monitor {
+        if let Some(pt) = find_on_other_monitors(current, current_mon, monitors, blockers, 0.0) {
+            return Some((pt, true));
+        }
+    }
+    // 3. Fall back to a spot with minimal overlap (well below the 25% occlusion threshold so we won't ping-pong).
+    let current_ratio = occluded_ratio(body_rect(current), blockers);
+    let fallback_max = (current_ratio - 0.15).min(0.18);
+    if fallback_max > 0.0 {
+        if let Some(pt) = find_on_current_monitor(current, current_mon, blockers, fallback_max) {
+            return Some((pt, false));
+        }
+        if allow_cross_monitor {
+            if let Some(pt) =
+                find_on_other_monitors(current, current_mon, monitors, blockers, fallback_max)
+            {
+                return Some((pt, true));
+            }
+        }
+    }
+    None
+}
+
+/// Find the nearest unobstructed (or minimally obstructed) spot along the monitor bottom line.
+/// Returns `Some((target_point, is_cross_monitor))` if a clear spot exists.
+pub fn find_evade_target(
+    current: POINT,
+    current_mon: RECT,
+    blockers: &[RECT],
+    allow_cross_monitor: bool,
+) -> Option<(POINT, bool)> {
+    let mut monitors: Vec<RECT> = Vec::new();
+    if allow_cross_monitor {
+        unsafe {
+            EnumDisplayMonitors(
+                null_mut(),
+                std::ptr::null(),
+                Some(collect_monitors),
+                (&mut monitors as *mut Vec<RECT>) as LPARAM,
+            );
+        }
+    }
+    find_evade_target_with_monitors(current, current_mon, &monitors, blockers, allow_cross_monitor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evades_into_narrow_right_gap_instead_of_staying_buried() {
+        let left_mon = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let pos = POINT { x: -469, y: 784 };
+        let blockers = vec![
+            RECT {
+                left: -1725,
+                top: 34,
+                right: -161,
+                bottom: 1059,
+            },
+            RECT {
+                left: -1862,
+                top: 82,
+                right: -497,
+                bottom: 1030,
+            },
+        ];
+        assert!(is_occluded(pos, &blockers));
+        let (target, is_cross) =
+            find_evade_target_with_monitors(pos, left_mon, &[left_mon], &blockers, false)
+                .expect("should move into the 161px gap on the right");
+        assert!(!is_cross);
+        assert!(target.x > pos.x);
+        assert!(!is_occluded(target, &blockers));
+    }
+
+    #[test]
+    fn stays_put_when_entire_bottom_is_covered() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let pos = POINT { x: 1600, y: 784 };
+        let blockers = vec![RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }];
+        assert!(is_occluded(pos, &blockers));
+        assert!(
+            find_evade_target_with_monitors(pos, mon, &[mon], &blockers, false).is_none()
+        );
+    }
 }

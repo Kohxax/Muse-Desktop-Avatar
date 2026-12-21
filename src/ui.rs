@@ -1112,10 +1112,12 @@ pub fn run() -> Result<()> {
                     let state_secs = state_began.elapsed().as_secs_f32();
 
                     // Check if a foreground window is covering the mascot and step aside if needed.
+                    let can_dodge_life = matches!(life, Life::Idle | Life::Stroll { .. } | Life::Playing)
+                        || (life == Life::Dozing && state_duration > 0.0);
                     if autonomy
                         && !topmost
                         && !is_dragging
-                        && matches!(life, Life::Idle | Life::Stroll { .. } | Life::Playing)
+                        && can_dodge_life
                         && evade_cooldown.elapsed() >= Duration::from_secs(8)
                         && dodge_check.elapsed() >= Duration::from_millis(350)
                     {
@@ -1203,7 +1205,20 @@ pub fn run() -> Result<()> {
                                 occluded_since = None;
                             }
                         }
-                    } else if !matches!(life, Life::Idle | Life::Stroll { .. } | Life::Playing) {
+                    } else if !autonomy
+                        || topmost
+                        || is_dragging
+                        || matches!(
+                            life,
+                            Life::Evade { .. }
+                                | Life::WorkingRemote
+                                | Life::ReactPet
+                                | Life::ReactCelebrate
+                                | Life::ReactPoke
+                                | Life::ReactPokeMulti
+                        )
+                        || (life == Life::Dozing && state_duration == 0.0)
+                    {
                         occluded_since = None;
                     }
 
