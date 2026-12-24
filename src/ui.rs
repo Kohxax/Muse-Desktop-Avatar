@@ -5,7 +5,7 @@ use crate::{
     dodge,
     journal::Journal,
     render::*,
-    video::{self, Clip},
+    video::{self, Clip, WalkClips},
 };
 use anyhow::{Result, ensure};
 use image::RgbaImage;
@@ -511,6 +511,14 @@ impl Life {
     fn has_ground_shadow(self) -> bool {
         matches!(self.motion(), CALL_IDLE | WAKING | MAKING)
     }
+    fn walk_dir(self) -> Option<i8> {
+        match self {
+            Life::Stroll { dir, .. } | Life::Evade { dir, .. } => {
+                Some(if dir >= 0.0 { 1 } else { -1 })
+            }
+            _ => None,
+        }
+    }
     fn journal_info(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Life::Greeting => ("greeting", "挨拶", "waking"),
@@ -530,7 +538,12 @@ impl Life {
     }
 }
 
-fn load_clips(dir: PathBuf, indices: Vec<usize>, out: mpsc::Sender<(PathBuf, usize, Clip)>) {
+enum MediaMsg {
+    Motion(PathBuf, usize, Clip),
+    Walk(Option<WalkClips>),
+}
+
+fn load_clips(dir: PathBuf, indices: Vec<usize>, out: mpsc::Sender<MediaMsg>) {
     if indices.is_empty() {
         return;
     }
@@ -541,11 +554,25 @@ fn load_clips(dir: PathBuf, indices: Vec<usize>, out: mpsc::Sender<(PathBuf, usi
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() {
             for i in indices {
                 if let Ok(clip) = video::decode(&dir, MOTIONS[i], EDGE as u32) {
-                    if out.send((dir.clone(), i, clip)).is_err() {
+                    if out.send(MediaMsg::Motion(dir.clone(), i, clip)).is_err() {
                         break;
                     }
                 }
             }
+            let _ = MFShutdown();
+        }
+        RoUninitialize();
+    });
+}
+
+fn load_walk(edge: u32, out: mpsc::Sender<MediaMsg>) {
+    thread::spawn(move || unsafe {
+        if RoInitialize(RO_INIT_MULTITHREADED).is_err() {
+            return;
+        }
+        if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() {
+            let clips = video::load_custom_walk(edge);
+            let _ = out.send(MediaMsg::Walk(clips));
             let _ = MFShutdown();
         }
         RoUninitialize();
@@ -561,13 +588,21 @@ fn resolve_frame<'a>(
     clips: &'a [Option<Clip>; MOTIONS.len()],
     still: &'a RgbaImage,
     sleep_still: Option<&'a RgbaImage>,
+    walk_clips: Option<&'a WalkClips>,
     life: Life,
     elapsed_ms: u64,
     ping_pong: bool,
-) -> (FrameSource<'a>, usize) {
+) -> (FrameSource<'a>, usize, bool) {
     if life == Life::Dozing {
         if let Some(img) = sleep_still {
-            return (FrameSource::Still(img), 900_000);
+            return (FrameSource::Still(img), 900_000, false);
+        }
+    }
+    if let Life::Stroll { dir, .. } | Life::Evade { dir, .. } = life {
+        if let Some((c, flip_x)) = walk_clips.and_then(|w| w.for_dir(dir)) {
+            let idx = (elapsed_ms / c.ms) as usize % c.frames.len();
+            let stamp = 800_000 + if flip_x { 10_000 } else { 0 } + idx;
+            return (FrameSource::Video(&c.frames[idx]), stamp, flip_x);
         }
     }
     let motion = life.motion();
@@ -583,7 +618,7 @@ fn resolve_frame<'a>(
         (motion, None)
     };
     let Some(c) = clip else {
-        return (FrameSource::Still(still), 900_001);
+        return (FrameSource::Still(still), 900_001, false);
     };
     let effective_ms = if ping_pong {
         let phase = elapsed_ms % 1100;
@@ -592,7 +627,11 @@ fn resolve_frame<'a>(
         elapsed_ms
     };
     let idx = (effective_ms / c.ms) as usize % c.frames.len();
-    (FrameSource::Video(&c.frames[idx]), actual_motion * 10000 + idx)
+    (
+        FrameSource::Video(&c.frames[idx]),
+        actual_motion * 10000 + idx,
+        false,
+    )
 }
 
 fn spawn_particle(
@@ -713,8 +752,10 @@ pub fn run() -> Result<()> {
 
         let (media, frames) = mpsc::channel();
         let mut clips: [Option<Clip>; MOTIONS.len()] = Default::default();
+        let mut walk_clips: Option<WalkClips> = None;
         let load_order = vec![WAKING, CALL_IDLE, MAKING, WORKING, IDLE, CELEBRATE];
         load_clips(dir.clone(), load_order.clone(), media.clone());
+        load_walk(EDGE as u32, media.clone());
 
         let (tx, events) = mpsc::channel();
         let dir_rev = dir
@@ -722,7 +763,7 @@ pub fn run() -> Result<()> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        let journal = Journal::load(dir_rev, sleep_still.is_some());
+        let journal = Journal::load(dir_rev, sleep_still.is_some(), false);
         let bg_tx = tx.clone();
         let bg_journal = journal.clone();
         thread::spawn(move || chat::run(bg_tx, bg_journal));
@@ -745,8 +786,17 @@ pub fn run() -> Result<()> {
         let mut life = Life::Greeting;
         let mut state_began = Instant::now();
         let mut state_duration = 4.2f32;
-        let mut transition: Option<(RgbaImage, Instant)> = None;
-        let mut last_drawn: RgbaImage = still.clone();
+        let mut transition: Option<(RgbaImage, Instant, bool)> = None;
+        struct DrawnState {
+            img: RgbaImage,
+            flip_x: bool,
+            has_walk: bool,
+        }
+        let mut last_drawn = DrawnState {
+            img: still.clone(),
+            flip_x: false,
+            has_walk: false,
+        };
         let mut prev_stamp = usize::MAX;
         let mut working_ping = Instant::now();
 
@@ -774,13 +824,15 @@ pub fn run() -> Result<()> {
                            duration: f32,
                            state_began: &mut Instant,
                            state_duration: &mut f32,
-                           transition: &mut Option<(RgbaImage, Instant)>,
-                           last_drawn: &RgbaImage,
+                           transition: &mut Option<(RgbaImage, Instant, bool)>,
+                           last_drawn: &DrawnState,
                            dirty: &mut bool| {
+            let walk_changed = last_drawn.has_walk && life.walk_dir() != new_life.walk_dir();
             let visual_changed = life.motion() != new_life.motion()
-                || (*life == Life::Dozing) != (new_life == Life::Dozing);
+                || (*life == Life::Dozing) != (new_life == Life::Dozing)
+                || walk_changed;
             if visual_changed {
-                *transition = Some((last_drawn.clone(), Instant::now()));
+                *transition = Some((last_drawn.img.clone(), Instant::now(), last_drawn.flip_x));
             }
             *life = new_life;
             *state_began = Instant::now();
@@ -809,6 +861,7 @@ pub fn run() -> Result<()> {
                                 if manual {
                                     syncing = false;
                                     sleep_still = video::load_custom_still("sleep", EDGE as u32);
+                                    load_walk(EDGE as u32, media.clone());
                                     prev_stamp = usize::MAX;
                                     dirty = true;
                                 }
@@ -850,7 +903,11 @@ pub fn run() -> Result<()> {
                                             .and_then(|s| s.to_str())
                                             .unwrap_or("")
                                             .to_string();
-                                        j.set_appearance(rev, sleep_still.is_some());
+                                        j.set_appearance(
+                                            rev,
+                                            sleep_still.is_some(),
+                                            walk_clips.is_some(),
+                                        );
                                     }
                                     scale_y.vel += 1.4;
                                     let px = WIDTH as f32 * 0.5 + rng.range(-24.0, 24.0);
@@ -1072,13 +1129,26 @@ pub fn run() -> Result<()> {
                     }
 
                     // 2. Receive decoded clips.
-                    while let Ok((owner, i, clip)) = frames.try_recv() {
-                        if owner != dir {
-                            continue;
+                    while let Ok(msg) = frames.try_recv() {
+                        match msg {
+                            MediaMsg::Motion(owner, i, clip) => {
+                                if owner != dir {
+                                    continue;
+                                }
+                                clips[i] = Some(clip);
+                                prev_stamp = usize::MAX;
+                                dirty = true;
+                            }
+                            MediaMsg::Walk(w) => {
+                                walk_clips = w;
+                                last_drawn.has_walk = walk_clips.is_some();
+                                if let Ok(mut j) = journal.lock() {
+                                    j.set_custom_walk(walk_clips.is_some());
+                                }
+                                prev_stamp = usize::MAX;
+                                dirty = true;
+                            }
                         }
-                        clips[i] = Some(clip);
-                        prev_stamp = usize::MAX;
-                        dirty = true;
                     }
 
                     // 2b. Periodically flush completed petting sessions & sync state to journal.
@@ -1175,7 +1245,7 @@ pub fn run() -> Result<()> {
                                             let dx = (target.x - pos.x) as f32;
                                             let dy = (target.y - pos.y) as f32;
                                             let dist = (dx * dx + dy * dy).sqrt();
-                                            let speed = 88.0f32;
+                                            let speed = if walk_clips.is_some() { 96.0f32 } else { 88.0f32 };
                                             let dir_sign = if dx >= 0.0 { 1.0 } else { -1.0 };
                                             walk_x = pos.x as f32;
                                             walk_y = pos.y as f32;
@@ -1241,12 +1311,15 @@ pub fn run() -> Result<()> {
                                         } else if r < doze_p + 0.56 {
                                             let mon = monitor_info(pos).rcMonitor;
                                             let side_pad = (WIDTH - EDGE) / 2;
-                                            let min_x = (anchor.x - 90).max(mon.left - side_pad) as f32;
-                                            let max_x = (anchor.x + 90)
+                                            let span = if walk_clips.is_some() { 135 } else { 90 };
+                                            let min_step = if walk_clips.is_some() { 55.0 } else { 28.0 };
+                                            let base_speed = if walk_clips.is_some() { 58.0 } else { 46.0 };
+                                            let min_x = (anchor.x - span).max(mon.left - side_pad) as f32;
+                                            let max_x = (anchor.x + span)
                                                 .min((mon.right - WIDTH + side_pad).max(mon.left - side_pad))
                                                 as f32;
                                             let mut target = rng.range(min_x, max_x);
-                                            if (target - walk_x).abs() < 28.0 {
+                                            if (target - walk_x).abs() < min_step {
                                                 target = if walk_x > anchor.x as f32 {
                                                     min_x
                                                 } else {
@@ -1254,7 +1327,7 @@ pub fn run() -> Result<()> {
                                                 };
                                             }
                                             let dir_sign = if target >= walk_x { 1.0 } else { -1.0 };
-                                            let dur = ((target - walk_x).abs() / 46.0 + 2.0).clamp(2.0, 15.0);
+                                            let dur = ((target - walk_x).abs() / base_speed + 2.0).clamp(2.0, 15.0);
                                             (
                                                 Life::Stroll {
                                                     target_x: target,
@@ -1301,9 +1374,16 @@ pub fn run() -> Result<()> {
                                 }
                             }
                             Life::Stroll { target_x, dir } => {
-                                let phase = state_secs * 5.6;
-                                let stride = 0.45 + 1.10 * phase.sin().powi(2);
-                                let step = 46.0 * stride * dt;
+                                let step = if walk_clips.is_some() {
+                                    // Match the 1.04s two-step walk clip with a gentle stride pulse.
+                                    let phase = state_secs * std::f32::consts::PI / 0.52;
+                                    let stride = 0.86 + 0.28 * phase.sin().powi(2);
+                                    58.0 * stride * dt
+                                } else {
+                                    let phase = state_secs * 5.6;
+                                    let stride = 0.45 + 1.10 * phase.sin().powi(2);
+                                    46.0 * stride * dt
+                                };
                                 let diff = target_x - walk_x;
                                 if diff.abs() <= step || state_secs >= state_duration || !autonomy {
                                     if diff.abs() <= step {
@@ -1353,12 +1433,18 @@ pub fn run() -> Result<()> {
                                 speed,
                                 ..
                             } => {
-                                let phase = state_secs * 8.2;
-                                let stride = 0.45 + 1.10 * phase.sin().powi(2);
                                 let dx = target_x - walk_x;
                                 let dy = target_y - walk_y;
                                 let dist = (dx * dx + dy * dy).sqrt();
-                                let step = speed * stride * dt;
+                                let step = if walk_clips.is_some() {
+                                    let phase = state_secs * std::f32::consts::PI / 0.36;
+                                    let stride = 0.88 + 0.24 * phase.sin().powi(2);
+                                    speed * stride * dt
+                                } else {
+                                    let phase = state_secs * 8.2;
+                                    let stride = 0.45 + 1.10 * phase.sin().powi(2);
+                                    speed * stride * dt
+                                };
                                 if dist <= step || state_secs >= state_duration || !autonomy {
                                     if dist <= step {
                                         walk_x = target_x;
@@ -1556,20 +1642,27 @@ pub fn run() -> Result<()> {
                     let mut extra_sy = 0.0f32;
                     match life {
                         Life::Stroll { dir, .. } => {
-                            let phase = state_secs * 5.6;
-                            let lift = phase.sin().abs();
-                            let land = (1.0 - lift).powi(2);
-                            extra_y = -lift * 7.0;
-                            extra_tilt = phase.sin() * 0.105 + dir * 0.03;
-                            extra_sy = -land * 0.05;
+                            if walk_clips.is_none() {
+                                let phase = state_secs * 5.6;
+                                let lift = phase.sin().abs();
+                                let land = (1.0 - lift).powi(2);
+                                extra_y = -lift * 7.0;
+                                extra_tilt = phase.sin() * 0.105 + dir * 0.03;
+                                extra_sy = -land * 0.05;
+                            }
                         }
                         Life::Evade { dir, .. } => {
-                            let phase = state_secs * 8.2;
-                            let lift = phase.sin().abs();
-                            let land = (1.0 - lift).powi(2);
-                            extra_y = -lift * 8.0;
-                            extra_tilt = phase.sin() * 0.12 + dir * 0.04;
-                            extra_sy = -land * 0.055;
+                            if walk_clips.is_some() {
+                                // Subtle forward lean while hurrying out from behind a window.
+                                extra_tilt = dir * 0.03;
+                            } else {
+                                let phase = state_secs * 8.2;
+                                let lift = phase.sin().abs();
+                                let land = (1.0 - lift).powi(2);
+                                extra_y = -lift * 8.0;
+                                extra_tilt = phase.sin() * 0.12 + dir * 0.04;
+                                extra_sy = -land * 0.055;
+                            }
                         }
                         Life::Hop { hops, dir } => {
                             let cycle = 0.78f32;
@@ -1617,18 +1710,6 @@ pub fn run() -> Result<()> {
                         _ => {}
                     }
 
-                    let sy = (scale_y.val + extra_sy).clamp(0.76, 1.22);
-                    let sx = (1.0 / sy.sqrt()).clamp(0.84, 1.18);
-                    let pose = Pose {
-                        scale_x: sx,
-                        scale_y: sy,
-                        tilt: (tilt.val + extra_tilt).clamp(-0.28, 0.28),
-                        offset_x: 0.0,
-                        offset_y: (offset_y.val + extra_y).clamp(-56.0, 12.0),
-                        flip_x: false,
-                        shadow: if life.has_ground_shadow() { 1.0 } else { 0.0 },
-                    };
-
                     // 6. Update particles.
                     for p in &mut particles {
                         p.age += dt;
@@ -1639,7 +1720,13 @@ pub fn run() -> Result<()> {
                     particles.retain(|p| p.age < p.life);
 
                     // 7. Resolve video/still frame & crossfade.
-                    let speed = if life == Life::Dozing { 0.55 } else { 1.0 };
+                    let speed = if life == Life::Dozing {
+                        0.55
+                    } else if matches!(life, Life::Evade { .. }) && walk_clips.is_some() {
+                        1.42
+                    } else {
+                        1.0
+                    };
                     let elapsed_ms = if let Life::Hop { hops, .. } = life {
                         // Sync `waking` arm raise (0ms = arms up, 1800ms = arms down) with each hop arc.
                         let cycle = 0.78f32;
@@ -1660,16 +1747,29 @@ pub fn run() -> Result<()> {
                         (state_began.elapsed().as_millis() as f32 * speed) as u64
                     };
                     let ping_pong = life == Life::NoticeReply && elapsed_ms >= 1400;
-                    let (frame, stamp) = resolve_frame(
+                    let (frame, stamp, flip_x) = resolve_frame(
                         &clips,
                         &still,
                         sleep_still.as_ref(),
+                        walk_clips.as_ref(),
                         life,
                         elapsed_ms,
                         ping_pong,
                     );
 
-                    let blend_t = transition.as_ref().map(|(_, began)| {
+                    let sy = (scale_y.val + extra_sy).clamp(0.76, 1.22);
+                    let sx = (1.0 / sy.sqrt()).clamp(0.84, 1.18);
+                    let pose = Pose {
+                        scale_x: sx,
+                        scale_y: sy,
+                        tilt: (tilt.val + extra_tilt).clamp(-0.28, 0.28),
+                        offset_x: 0.0,
+                        offset_y: (offset_y.val + extra_y).clamp(-56.0, 12.0),
+                        flip_x,
+                        shadow: if life.has_ground_shadow() { 1.0 } else { 0.0 },
+                    };
+
+                    let blend_t = transition.as_ref().map(|(_, began, _)| {
                         (began.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0)
                     });
                     if blend_t.is_some_and(|t| t >= 1.0) {
@@ -1690,14 +1790,15 @@ pub fn run() -> Result<()> {
                     let prev_ref = transition
                         .as_ref()
                         .zip(blend_t)
-                        .map(|((img, _), t)| (img, t));
+                        .map(|((img, _, old_flip), t)| (img, t, *old_flip));
                     if prev_stamp != stamp {
                         match frame {
-                            FrameSource::Still(img) => last_drawn.copy_from_slice(img.as_raw()),
-                            FrameSource::Video(frame) => frame.unpack_into(&mut last_drawn)?,
+                            FrameSource::Still(img) => last_drawn.img.copy_from_slice(img.as_raw()),
+                            FrameSource::Video(frame) => frame.unpack_into(&mut last_drawn.img)?,
                         }
                     }
-                    surface.paint(hwnd, pos, &last_drawn, prev_ref, pose, &particles)?;
+                    last_drawn.flip_x = flip_x;
+                    surface.paint(hwnd, pos, &last_drawn.img, prev_ref, pose, &particles)?;
                     prev_stamp = stamp;
                     dirty = false;
                 }

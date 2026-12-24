@@ -297,7 +297,7 @@ impl Surface {
         window: HWND,
         position: POINT,
         frame: &RgbaImage,
-        prev: Option<(&RgbaImage, f32)>,
+        prev: Option<(&RgbaImage, f32, bool)>,
         pose: Pose,
         particles: &[Particle],
     ) -> Result<()> {
@@ -348,8 +348,9 @@ impl Surface {
                         let sx = if pose.flip_x { px_src - rx } else { px_src + rx };
                         let sy = py_src + ry;
                         let mut c = sample_bilinear(frame, sx, sy);
-                        if let Some((old_img, t)) = prev {
-                            let old = sample_bilinear(old_img, sx, sy);
+                        if let Some((old_img, t, old_flip)) = prev {
+                            let old_sx = if old_flip { px_src - rx } else { px_src + rx };
+                            let old = sample_bilinear(old_img, old_sx, sy);
                             let inv = 1.0 - t;
                             for i in 0..4 {
                                 c[i] = old[i] * inv + c[i] * t;

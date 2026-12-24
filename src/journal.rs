@@ -91,6 +91,7 @@ pub struct Journal {
     state_since: u64,
     avatar_revision: String,
     custom_sleep_enabled: bool,
+    custom_walk_enabled: bool,
     last_pet_at: Option<u64>,
     last_poke_at: Option<u64>,
     daily: BTreeMap<String, DailyStats>,
@@ -116,7 +117,11 @@ fn read_outfit_note() -> Option<String> {
 }
 
 impl Journal {
-    pub fn load(avatar_revision: String, custom_sleep_enabled: bool) -> SharedJournal {
+    pub fn load(
+        avatar_revision: String,
+        custom_sleep_enabled: bool,
+        custom_walk_enabled: bool,
+    ) -> SharedJournal {
         let now = now_unix();
         let mut j = Self {
             app_started_at: now,
@@ -126,6 +131,7 @@ impl Journal {
             state_since: now,
             avatar_revision,
             custom_sleep_enabled,
+            custom_walk_enabled,
             last_pet_at: None,
             last_poke_at: None,
             daily: BTreeMap::new(),
@@ -169,9 +175,19 @@ impl Journal {
         Arc::new(Mutex::new(j))
     }
 
-    pub fn set_appearance(&mut self, avatar_revision: String, custom_sleep_enabled: bool) {
+    pub fn set_appearance(
+        &mut self,
+        avatar_revision: String,
+        custom_sleep_enabled: bool,
+        custom_walk_enabled: bool,
+    ) {
         self.avatar_revision = avatar_revision;
         self.custom_sleep_enabled = custom_sleep_enabled;
+        self.custom_walk_enabled = custom_walk_enabled;
+    }
+
+    pub fn set_custom_walk(&mut self, enabled: bool) {
+        self.custom_walk_enabled = enabled;
     }
 
     pub fn set_state(&mut self, activity: &str, label_ja: &str, expression: &str) {
@@ -379,6 +395,7 @@ impl Journal {
                 "outfit": read_outfit_note(),
                 "avatar_revision": self.avatar_revision,
                 "custom_sleep_enabled": self.custom_sleep_enabled,
+                "custom_walk_enabled": self.custom_walk_enabled,
             },
             "last_interaction": {
                 "pet_at": self.last_pet_at.map(format_jst_iso),
