@@ -1993,19 +1993,16 @@ pub fn run() -> Result<()> {
                                 Some(SitFrame::Clip(0))
                             } else if n_blink > 0 {
                                 if let Some(began) = sit_blink_began {
-                                    // Crisp natural blink: half -> closed (hold) -> half -> open (~260ms total).
-                                    let step = (began.elapsed().as_millis() / 46) as usize;
-                                    let total = n_blink * 2 + 1;
-                                    if step >= total {
-                                        sit_blink_began = None;
-                                        sit_next_blink = now + Duration::from_secs_f32(rng.range(2.8, 5.0));
-                                        Some(SitFrame::Clip(0))
-                                    } else if step < n_blink {
-                                        Some(SitFrame::Blink(step))
-                                    } else if step == n_blink {
-                                        Some(SitFrame::Blink(n_blink - 1))
-                                    } else {
-                                        Some(SitFrame::Blink(total - 1 - step))
+                                    // Close quickly, hold for 60 ms, then ease back open.
+                                    match now.duration_since(began).as_millis() {
+                                        0..25 | 160..215 => Some(SitFrame::Blink(0)),
+                                        25..55 | 115..160 => Some(SitFrame::Blink(1)),
+                                        55..115 => Some(SitFrame::Blink(2)),
+                                        _ => {
+                                            sit_blink_began = None;
+                                            sit_next_blink = now + Duration::from_secs_f32(rng.range(2.8, 5.0));
+                                            Some(SitFrame::Clip(0))
+                                        }
                                     }
                                 } else if now >= sit_next_blink {
                                     sit_blink_began = Some(now);
