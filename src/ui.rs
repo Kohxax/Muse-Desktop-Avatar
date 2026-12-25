@@ -1339,7 +1339,7 @@ pub fn run() -> Result<()> {
 
                     let is_dragging = drag.as_ref().is_some_and(|d| d.3);
                     let pet_recent = last_pet_input.elapsed() < Duration::from_millis(260);
-                    let head_pet_active = last_head_pet.elapsed() < Duration::from_millis(1100);
+                    let head_pet_active = last_head_pet.elapsed() < Duration::from_millis(800);
                     if life != Life::Sitting {
                         sit_pet_until = now;
                     }
@@ -2389,7 +2389,7 @@ pub fn run() -> Result<()> {
                                 switch_life(
                                     &mut life,
                                     Life::ReactPet,
-                                    4.0,
+                                    3.0,
                                     &mut state_began,
                                     &mut state_duration,
                                     &mut dirty,
@@ -2461,12 +2461,12 @@ pub fn run() -> Result<()> {
                             {
                                 pet_charge = 0.0;
                                 if seated_pet {
-                                    sit_pet_until = Instant::now() + Duration::from_millis(4200);
+                                    sit_pet_until = Instant::now() + Duration::from_millis(3200);
                                 } else {
                                     switch_life(
                                         &mut life,
                                         Life::ReactPet,
-                                        4.2,
+                                        3.2,
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut dirty,
@@ -2490,7 +2490,7 @@ pub fn run() -> Result<()> {
                             {
                                 pet_deep = 0.0;
                                 if seated_pet {
-                                    sit_pet_until = Instant::now() + Duration::from_secs(5);
+                                    sit_pet_until = Instant::now() + Duration::from_secs(4);
                                 } else {
                                     switch_life(
                                         &mut life,
