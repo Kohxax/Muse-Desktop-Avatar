@@ -567,6 +567,7 @@ pub enum CustomMedia {
 pub struct CustomPoses {
     pub sit: Option<CustomMedia>,
     pub sit_blink_frames: Vec<Frame>,
+    pub sit_pet: Option<RgbaImage>,
     pub pet: Option<CustomMedia>,
     pub lift: Option<CustomMedia>,
 }
@@ -766,8 +767,7 @@ fn load_custom_pose_slot(
     )
 }
 
-/// Load custom pose assets (`sit`, `pet`, `lift`) from `%LOCALAPPDATA%\Muse-Desktop\custom\`.
-/// Each slot accepts either `{name}.mp4` (priority) or `{name}.{png,webp,jpg,jpeg}`.
+/// Load custom poses and the optional seated petting still from the custom folder.
 pub fn load_custom_poses(edge: u32) -> CustomPoses {
     let Ok(root) = account::directory() else {
         return CustomPoses::default();
@@ -800,6 +800,13 @@ pub fn load_custom_poses(edge: u32) -> CustomPoses {
     CustomPoses {
         sit,
         sit_blink_frames,
+        sit_pet: load_custom_still_ex(
+            &dir,
+            "sit_pet",
+            edge,
+            SIT_BODY_HEIGHT_RATIO,
+            FULL_BODY_BOTTOM_RATIO,
+        ),
         pet,
         lift,
     }

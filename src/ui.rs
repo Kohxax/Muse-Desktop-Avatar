@@ -615,6 +615,7 @@ enum FrameSource<'a> {
 enum VisualSlot {
     Lift,
     Pet,
+    SitPet,
     Sit,
     Sleep,
     Walk(i8),
@@ -663,6 +664,11 @@ fn resolve_frame<'a>(
         }
     }
     if (head_pet_active || life == Life::ReactPet) && life != Life::WorkingRemote {
+        if life == Life::Sitting {
+            if let Some(img) = custom_poses.sit_pet.as_ref() {
+                return (FrameSource::Still(img), 919_000, false, VisualSlot::SitPet);
+            }
+        }
         if let Some(media) = custom_poses.pet.as_ref() {
             let (src, stamp) = resolve_custom_media(media, 920_000, pose_elapsed_ms);
             return (src, stamp, false, VisualSlot::Pet);
@@ -942,6 +948,7 @@ pub fn run() -> Result<()> {
         let mut pet_spark = 0.0f32;
         let mut last_pet_input = Instant::now() - Duration::from_secs(10);
         let mut last_head_pet = Instant::now() - Duration::from_secs(10);
+        let mut sit_pet_until = Instant::now();
         let mut tickle_last_dx_sign: i8 = 0;
         let mut tickle_flips: u32 = 0;
         let mut last_tickle_flip = Instant::now() - Duration::from_secs(10);
@@ -1333,6 +1340,12 @@ pub fn run() -> Result<()> {
                     let is_dragging = drag.as_ref().is_some_and(|d| d.3);
                     let pet_recent = last_pet_input.elapsed() < Duration::from_millis(260);
                     let head_pet_active = last_head_pet.elapsed() < Duration::from_millis(1100);
+                    if life != Life::Sitting {
+                        sit_pet_until = now;
+                    }
+                    let sit_pet_active = life == Life::Sitting
+                        && custom_poses.sit_pet.is_some()
+                        && (head_pet_active || now < sit_pet_until);
                     let vibing_now = music_vibe
                         && music_active
                         && visible
@@ -1658,7 +1671,7 @@ pub fn run() -> Result<()> {
                                 }
                             }
                             Life::Sitting => {
-                                if autonomy && state_duration > 0.0 && state_secs >= state_duration {
+                                if autonomy && !sit_pet_active && state_duration > 0.0 && state_secs >= state_duration {
                                     let idle_s = user_idle_secs();
                                     let hour = local_hour();
                                     let late_night = !(6..23).contains(&hour);
@@ -1966,7 +1979,7 @@ pub fn run() -> Result<()> {
                     // Advance calm seated video scheduler (rest at frame 0 + head-still pure eye blinks + occasional full gesture).
                     let calm_sit_video = life == Life::Sitting
                         && matches!(custom_poses.sit, Some(CustomMedia::Video(ref c)) if (c.frames.len() as u64).saturating_mul(c.ms) >= 2500);
-                    let sit_frame_override = if calm_sit_video {
+                    let sit_frame_override = if calm_sit_video && !sit_pet_active {
                         if let Some(CustomMedia::Video(c)) = custom_poses.sit.as_ref() {
                             if prev_visual_slot != Some(VisualSlot::Sit) {
                                 sit_full_playing = false;
@@ -2200,7 +2213,7 @@ pub fn run() -> Result<()> {
                         &custom_poses,
                         life,
                         is_dragging,
-                        head_pet_active,
+                        head_pet_active || sit_pet_active,
                         elapsed_ms,
                         pose_elapsed_ms,
                         sit_frame_override,
@@ -2407,6 +2420,7 @@ pub fn run() -> Result<()> {
                                 );
                             }
 
+                            let seated_pet = life == Life::Sitting && custom_poses.sit_pet.is_some();
                             if tickling
                                 && tickle_charge > 160.0
                                 && !matches!(
@@ -2439,20 +2453,25 @@ pub fn run() -> Result<()> {
                                     );
                                 }
                             } else if pet_charge > 260.0
+                                && !(seated_pet && Instant::now() < sit_pet_until)
                                 && !matches!(
                                     life,
                                     Life::ReactPet | Life::ReactCelebrate | Life::WorkingRemote
                                 )
                             {
                                 pet_charge = 0.0;
-                                switch_life(
-                                    &mut life,
-                                    Life::ReactPet,
-                                    4.2,
-                                    &mut state_began,
-                                    &mut state_duration,
-                                    &mut dirty,
-                                );
+                                if seated_pet {
+                                    sit_pet_until = Instant::now() + Duration::from_millis(4200);
+                                } else {
+                                    switch_life(
+                                        &mut life,
+                                        Life::ReactPet,
+                                        4.2,
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut dirty,
+                                    );
+                                }
                                 offset_y.vel -= 55.0;
                                 for _ in 0..2 {
                                     let px = WIDTH as f32 * 0.5 + rng.range(-34.0, 34.0);
@@ -2470,14 +2489,18 @@ pub fn run() -> Result<()> {
                                 && life != Life::WorkingRemote
                             {
                                 pet_deep = 0.0;
-                                switch_life(
-                                    &mut life,
-                                    Life::ReactCelebrate,
-                                    5.0,
-                                    &mut state_began,
-                                    &mut state_duration,
-                                    &mut dirty,
-                                );
+                                if seated_pet {
+                                    sit_pet_until = Instant::now() + Duration::from_secs(5);
+                                } else {
+                                    switch_life(
+                                        &mut life,
+                                        Life::ReactCelebrate,
+                                        5.0,
+                                        &mut state_began,
+                                        &mut state_duration,
+                                        &mut dirty,
+                                    );
+                                }
                                 offset_y.vel -= 70.0;
                                 for i in 0..3 {
                                     let px = WIDTH as f32 * 0.5 + rng.range(-42.0, 42.0);
