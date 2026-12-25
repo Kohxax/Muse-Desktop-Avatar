@@ -1,4 +1,4 @@
-use crate::journal::SharedJournal;
+use crate::journal::{SharedJournal, parse_iso8601_unix};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::sync::mpsc;
@@ -13,7 +13,8 @@ Windows デスクトップに常駐する愛玩マスコットです。チャッ
 ## コマンドの使い分け
 
 ### mascot.status（読み取り専用）
-- 現在の過ごし方（待機 / 立ち寝 / 歩行 / ジャンプ / 遊び / 撫でられ中 / 作業中）と経過秒数、表情・衣装メモ、直近のふれあい時刻、JST（+09:00）基準の今日・直近7日の集計、直近20件の撫でセッション履歴を返します。
+- 現在の過ごし方（待機 / 立ち寝 / 歩行 / ジャンプ / 遊び / 撫でられ中 / 作業中）と経過秒数、表情・衣装メモ、直近のふれあい時刻、JST（+09:00）基準の今日・直近7日集計および日別集計（`daily_jst`）、直近100件の撫でセッション履歴（各セッションに `id` 付き）を返します。
+- 任意引数 `since`（ISO8601 文字列）を渡すと、その時刻以降の `recent_pet_sessions` に絞って取得できます。
 - 撫でられたことやつつかれたことは、チャット上でいちいち言及しないでください。静かに覚えておき、嬉しかったことを動画や振り返りにまとめるときなどの自然な要素として活かしてください。
 - マウス座標、アクティブウィンドウ名、キー入力などの監視情報は含みません。
 
@@ -65,9 +66,14 @@ pub fn register_message(node_id: &str, request_id: &str) -> Value {
                     "optional": {}
                 },
                 "mascot.status": {
-                    "description": "Read-only desktop mascot status: current activity/expression, JST today & 7-day petting/poking totals, last interaction timestamps, and recent petting sessions.",
+                    "description": "Read-only desktop mascot status: current activity/expression, JST today / 7-day / daily_jst totals, last interaction timestamps, and up to 100 recent petting sessions (with UUID id). Optional `since` filters recent_pet_sessions.",
                     "required": {},
-                    "optional": {},
+                    "optional": {
+                        "since": {
+                            "type": "string",
+                            "description": "Optional ISO8601 timestamp (e.g. 2026-12-25T21:07:00+09:00) to filter recent_pet_sessions."
+                        }
+                    },
                     "timeout_ms": 5000
                 },
                 "mascot.react": {
@@ -151,8 +157,27 @@ pub fn handle_invoke(
             }
         }),
         "mascot.status" => {
+            let since_raw = params
+                .and_then(|p| p.get("since"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let since_unix = match since_raw {
+                Some(s) => match parse_iso8601_unix(s) {
+                    Some(ts) => Some(ts),
+                    None => {
+                        return Some(json!({
+                            "method": "link.result",
+                            "id": invoke_id,
+                            "ok": false,
+                            "error": "since must be a valid ISO8601 timestamp"
+                        }));
+                    }
+                },
+                None => None,
+            };
             let payload = match journal.lock() {
-                Ok(mut j) => j.status_payload(),
+                Ok(mut j) => j.status_payload(since_unix),
                 Err(_) => json!({"error": "state lock poisoned"}),
             };
             json!({
