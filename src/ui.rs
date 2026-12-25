@@ -91,6 +91,33 @@ fn apply_zorder(hwnd: HWND, topmost: bool) {
     }
 }
 
+fn follow_perch_zorder(hwnd: HWND, host: HWND) {
+    unsafe {
+        let above = GetWindow(host, GW_HWNDPREV);
+        let is_topmost = |window| GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+        let host_topmost = is_topmost(host);
+        let same_band = is_topmost(hwnd) == host_topmost;
+        if above == hwnd && same_band {
+            return;
+        }
+        // Bypass our WM_WINDOWPOSCHANGING override only for this placement.
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+        if !same_band {
+            let band = if host_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            SetWindowPos(hwnd, band, 0, 0, 0, 0, flags);
+            if above == hwnd {
+                return;
+            }
+        }
+        let after = if !above.is_null() && !host_topmost && is_topmost(above) {
+            HWND_TOP
+        } else {
+            above
+        };
+        SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -1404,6 +1431,9 @@ pub fn run() -> Result<()> {
                                 }
                             });
                             if let Some((r, _)) = valid {
+                                if !topmost {
+                                    follow_perch_zorder(hwnd, phwnd);
+                                }
                                 let min_x = r.left + 32 - WIDTH / 2;
                                 let max_x = (r.right - 32 - WIDTH / 2).max(min_x);
                                 let target = constrain(POINT {
@@ -1428,6 +1458,9 @@ pub fn run() -> Result<()> {
                                 }
                             } else {
                                 perch = None;
+                                if !topmost {
+                                    apply_zorder(hwnd, false);
+                                }
                                 let mon = monitor_info(POINT {
                                     x: pos.x + WIDTH / 2,
                                     y: pos.y + TOP + EDGE / 2,
@@ -2289,7 +2322,9 @@ pub fn run() -> Result<()> {
                         if dx.abs() + dy.abs() > 5 || *moved {
                             if !*moved {
                                 *moved = true;
-                                perch = None;
+                                if perch.take().is_some() && !topmost {
+                                    apply_zorder(hwnd, false);
+                                }
                                 manual_sit = false;
                                 pose_began = Instant::now();
                                 if matches!(
