@@ -571,18 +571,34 @@ pub struct CustomPoses {
     pub lift: Option<CustomMedia>,
 }
 
+fn is_face_skin(p: [u8; 4]) -> bool {
+    let [r, g, b, a] = p;
+    a >= 200
+        && r >= 200
+        && g >= 165
+        && b >= 140
+        && r >= g.saturating_add(4)
+        && g.saturating_add(4) >= b
+        && (r as i32 - b as i32) >= 12
+}
+
+fn is_stem_or_fur(p: [u8; 4]) -> bool {
+    let [r, g, b, _] = p;
+    // Green stem (G clearly above R) or purple fur (B clearly above G and darker than cream skin).
+    (g as i32 - r as i32) >= 6 || ((b as i32 - g as i32) >= 12 && r < 185)
+}
+
 fn face_bounds(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
     let (w, h) = img.dimensions();
     let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
     let mut cnt = 0u32;
-    let y_start = h * 18 / 100;
-    let y_end = h * 62 / 100;
+    let y_start = h * 20 / 100;
+    let y_end = h * 72 / 100;
     let x_start = w * 18 / 100;
     let x_end = w * 82 / 100;
     for y in y_start..y_end {
         for x in x_start..x_end {
-            let [r, g, b, a] = img.get_pixel(x, y).0;
-            if a >= 200 && r >= 195 && g >= 165 && b >= 135 && (r as i32 - b as i32) >= 8 {
+            if is_face_skin(img.get_pixel(x, y).0) {
                 x0 = x0.min(x);
                 y0 = y0.min(y);
                 x1 = x1.max(x);
@@ -606,10 +622,56 @@ fn build_pure_blink_frames(frames: &[RgbaImage], blink_peak: usize) -> Vec<Frame
     };
     let cx0 = bx0 as f32 + bw0 as f32 * 0.5;
     let cy0 = by0 as f32 + bh0 as f32 * 0.5;
-    // Soft oval covering the eye band strictly inside the face boundary.
-    let rx = (bw0 as f32 * 0.39).max(4.0);
-    let ry = (bh0 as f32 * 0.28).max(4.0);
-    let eye_cy = by0 as f32 + bh0 as f32 * 0.46;
+    // Measure the actual eye-band vertical center from the strongest pixel changes inside the face.
+    let mut eye_y_sum = 0.0f32;
+    let mut eye_w_sum = 0.0f32;
+    let src_peak = &frames[blink_peak];
+    let (pdx, pdy) = if let Some((bx1, by1, bw1, bh1)) = face_bounds(src_peak) {
+        let cx1 = bx1 as f32 + bw1 as f32 * 0.5;
+        let cy1 = by1 as f32 + bh1 as f32 * 0.5;
+        (
+            (cx1 - cx0).round().clamp(-6.0, 6.0) as i32,
+            (cy1 - cy0).round().clamp(-6.0, 6.0) as i32,
+        )
+    } else {
+        (0, 0)
+    };
+    let (w, h) = f0.dimensions();
+    let scan_x0 = bx0 + bw0 * 14 / 100;
+    let scan_x1 = bx0 + bw0 * 86 / 100;
+    let scan_y0 = by0 + bh0 * 18 / 100;
+    let scan_y1 = by0 + bh0 * 72 / 100;
+    for y in scan_y0..scan_y1 {
+        for x in scan_x0..scan_x1 {
+            let sx = x as i32 + pdx;
+            let sy = y as i32 + pdy;
+            if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                continue;
+            }
+            let p0 = f0.get_pixel(x, y).0;
+            let p1 = src_peak.get_pixel(sx as u32, sy as u32).0;
+            if is_stem_or_fur(p0) || is_stem_or_fur(p1) {
+                continue;
+            }
+            let d = (p0[0] as i32 - p1[0] as i32).abs()
+                + (p0[1] as i32 - p1[1] as i32).abs()
+                + (p0[2] as i32 - p1[2] as i32).abs();
+            if d >= 45 {
+                let wt = d as f32;
+                eye_y_sum += y as f32 * wt;
+                eye_w_sum += wt;
+            }
+        }
+    }
+    let eye_cy = if eye_w_sum > 0.0 {
+        (eye_y_sum / eye_w_sum).clamp(by0 as f32 + bh0 as f32 * 0.30, by0 as f32 + bh0 as f32 * 0.62)
+    } else {
+        by0 as f32 + bh0 as f32 * 0.46
+    };
+    // Keep the soft oval strictly inside the face boundary so hair/hood/stem edges are never touched.
+    let rx = (bw0 as f32 * 0.38).max(4.0);
+    let max_ry = ((eye_cy - by0 as f32 - 2.0).min(by0 as f32 + bh0 as f32 - eye_cy - 2.0)).max(3.0);
+    let ry = (bh0 as f32 * 0.24).clamp(4.0, max_ry);
 
     // Pick half-closed -> closed frames around `blink_peak`.
     let half_idx = blink_peak.saturating_sub(2).max(1);
@@ -622,7 +684,6 @@ fn build_pure_blink_frames(frames: &[RgbaImage], blink_peak: usize) -> Vec<Frame
         vec![blink_peak]
     };
 
-    let (w, h) = f0.dimensions();
     let mut out_frames = Vec::with_capacity(indices.len());
     for idx in indices {
         let src = &frames[idx];
@@ -638,10 +699,10 @@ fn build_pure_blink_frames(frames: &[RgbaImage], blink_peak: usize) -> Vec<Frame
         };
 
         let mut comp = f0.clone();
-        let px0 = ((cx0 - rx - 2.0).floor() as i32).max(0) as u32;
-        let px1 = ((cx0 + rx + 2.0).ceil() as i32).min(w as i32 - 1) as u32;
-        let py0 = ((eye_cy - ry - 2.0).floor() as i32).max(0) as u32;
-        let py1 = ((eye_cy + ry + 2.0).ceil() as i32).min(h as i32 - 1) as u32;
+        let px0 = ((cx0 - rx - 1.0).floor() as i32).max(bx0 as i32 + 2) as u32;
+        let px1 = ((cx0 + rx + 1.0).ceil() as i32).min((bx0 + bw0) as i32 - 3) as u32;
+        let py0 = ((eye_cy - ry - 1.0).floor() as i32).max(by0 as i32 + 2) as u32;
+        let py1 = ((eye_cy + ry + 1.0).ceil() as i32).min((by0 + bh0) as i32 - 3) as u32;
 
         for y in py0..=py1 {
             let ny = (y as f32 - eye_cy) / ry;
@@ -656,6 +717,11 @@ fn build_pure_blink_frames(frames: &[RgbaImage], blink_peak: usize) -> Vec<Frame
                 if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
                     continue;
                 }
+                let p0 = f0.get_pixel(x, y).0;
+                let p1 = src.get_pixel(sx as u32, sy as u32).0;
+                if p0[3] < 200 || p1[3] < 200 || is_stem_or_fur(p0) || is_stem_or_fur(p1) {
+                    continue;
+                }
                 let dist = r2.sqrt();
                 // Full weight in inner 65%, smoothstep feather to 0 at 100%.
                 let m = if dist <= 0.65 {
@@ -664,11 +730,6 @@ fn build_pure_blink_frames(frames: &[RgbaImage], blink_peak: usize) -> Vec<Frame
                     let t = ((1.0 - dist) / 0.35).clamp(0.0, 1.0);
                     t * t * (3.0 - 2.0 * t)
                 };
-                let p0 = f0.get_pixel(x, y).0;
-                let p1 = src.get_pixel(sx as u32, sy as u32).0;
-                if p0[3] < 200 || p1[3] < 200 {
-                    continue;
-                }
                 let inv = 1.0 - m;
                 comp.put_pixel(
                     x,
@@ -687,8 +748,8 @@ fn build_pure_blink_frames(frames: &[RgbaImage], blink_peak: usize) -> Vec<Frame
     out_frames
 }
 
-/// Detect a gentle blink peak frame near the start of a seated video where the face/eyes change
-/// while the lower body remains still (so idle sitting can blink calmly without lifting legs).
+/// Detect a gentle blink peak frame near the start of a seated video where the eyes inside the
+/// face change while the lower body remains still.
 fn detect_blink_peak(frames: &[RgbaImage], ms: u64) -> Option<usize> {
     if frames.len() < 16 || (frames.len() as u64).saturating_mul(ms) < 2500 {
         return None;
@@ -696,16 +757,22 @@ fn detect_blink_peak(frames: &[RgbaImage], ms: u64) -> Option<usize> {
     let f0 = &frames[0];
     let (w, h) = f0.dimensions();
     let min_idx = ((220 / ms.max(1)) as usize).max(2);
-    let max_idx = ((620 / ms.max(1)) as usize).min(frames.len() - 1);
+    let max_idx = ((640 / ms.max(1)) as usize).min(frames.len() - 1);
     if min_idx >= max_idx {
         return None;
     }
 
-    let fx0 = w * 25 / 100;
-    let fx1 = w * 75 / 100;
-    let fy0 = h * 24 / 100;
-    let fy1 = h * 56 / 100;
-    let ly0 = h * 60 / 100;
+    let (fx0, fy0, fx1, fy1) = if let Some((bx, by, bw, bh)) = face_bounds(f0) {
+        (
+            bx + bw * 12 / 100,
+            by + bh * 18 / 100,
+            bx + bw * 88 / 100,
+            by + bh * 72 / 100,
+        )
+    } else {
+        (w * 25 / 100, h * 26 / 100, w * 75 / 100, h * 56 / 100)
+    };
+    let ly0 = h * 70 / 100;
 
     let mut best: Option<(f32, usize)> = None;
     for (i, img) in frames.iter().enumerate().take(max_idx + 1).skip(min_idx) {
@@ -745,7 +812,7 @@ fn detect_blink_peak(frames: &[RgbaImage], ms: u64) -> Option<usize> {
         }
         let face_diff = face_sum as f32 / face_cnt as f32;
         let lower_diff = lower_sum as f32 / lower_cnt as f32;
-        if lower_diff < 4.5 && face_diff > 1.2 && face_diff > lower_diff * 1.4 {
+        if lower_diff < 5.0 && face_diff > 1.2 && face_diff > lower_diff * 1.4 {
             if best.is_none_or(|(bf, _)| face_diff > bf) {
                 best = Some((face_diff, i));
             }
@@ -1461,29 +1528,44 @@ mod tests {
 
     #[test]
     fn detect_blink_peak_finds_face_only_change() {
-        let base = RgbaImage::from_pixel(40, 40, image::Rgba([240, 220, 200, 255]));
+        // Build a synthetic 80x80 avatar with purple fur, bright yellow-green stem on top,
+        // and cream face inside so green stem highlights are guaranteed to be ignored.
+        let mut base = RgbaImage::from_pixel(80, 80, image::Rgba([95, 45, 130, 255]));
+        for y in 12..24 {
+            for x in 20..60 {
+                base.put_pixel(x, y, image::Rgba([202, 222, 138, 255]));
+            }
+        }
+        for y in 26..48 {
+            for x in 24..56 {
+                base.put_pixel(x, y, image::Rgba([248, 228, 206, 255]));
+            }
+        }
+        let fb = face_bounds(&base).expect("face bounds detected");
+        assert!(fb.1 >= 26, "green stem must not be included in face_bounds");
+
         let mut frames = vec![base.clone(); 80];
-        // Frame 13 (~540ms at 42ms/frame) has darker closed eyes inside the face band only.
-        for y in 13..18 {
-            for x in 14..26 {
+        // Frame 13 (~540ms at 42ms/frame) has closed eyes inside the face band only.
+        for y in 34..39 {
+            for x in 30..50 {
                 frames[13].put_pixel(x, y, image::Rgba([40, 30, 30, 255]));
             }
         }
         // Frame 17 has lower body movement (e.g. leg lift) and must be skipped.
-        for y in 26..38 {
-            for x in 10..30 {
+        for y in 54..76 {
+            for x in 20..60 {
                 frames[17].put_pixel(x, y, image::Rgba([40, 30, 30, 255]));
             }
         }
         assert_eq!(detect_blink_peak(&frames, 42), Some(13));
         let pure = build_pure_blink_frames(&frames, 13);
         assert_eq!(pure.len(), 3);
-        let mut unpacked = RgbaImage::new(40, 40);
+        let mut unpacked = RgbaImage::new(80, 80);
         pure.last().unwrap().unpack_into(&mut unpacked).unwrap();
-        // Outside face oval (e.g. top-left / lower body) remains identical to frame 0.
-        assert_eq!(unpacked.get_pixel(2, 2), frames[0].get_pixel(2, 2));
-        assert_eq!(unpacked.get_pixel(20, 35), frames[0].get_pixel(20, 35));
-        // Eye band inside the face oval adopts the closed-eye pixels from frame 13.
-        assert_eq!(unpacked.get_pixel(20, 15), frames[13].get_pixel(20, 15));
+        // Green stem, purple fur, and lower body remain identical to frame 0.
+        assert_eq!(unpacked.get_pixel(40, 18), frames[0].get_pixel(40, 18));
+        assert_eq!(unpacked.get_pixel(40, 68), frames[0].get_pixel(40, 68));
+        // Eye band inside the face adopts the closed-eye pixels from frame 13.
+        assert_eq!(unpacked.get_pixel(40, 36), frames[13].get_pixel(40, 36));
     }
 }
