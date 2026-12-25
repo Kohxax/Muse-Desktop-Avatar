@@ -37,22 +37,17 @@ fn is_ignored_class(hwnd: HWND) -> bool {
     }
 }
 
-unsafe extern "system" fn collect_front_windows(hwnd: HWND, lp: LPARAM) -> BOOL {
+fn is_candidate_window(hwnd: HWND) -> bool {
     unsafe {
-        let ctx = &mut *(lp as *mut EnumCtx);
-        // EnumWindows iterates top-to-bottom in Z-order; stop once we reach ourselves.
-        if hwnd == ctx.self_hwnd {
-            return 0;
-        }
-        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-            return 1;
+        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if ex & WS_EX_TOOLWINDOW != 0 {
-            return 1;
+            return false;
         }
         if (ex & WS_EX_LAYERED != 0) && (ex & WS_EX_TRANSPARENT != 0) {
-            return 1;
+            return false;
         }
         let mut cloaked: u32 = 0;
         if DwmGetWindowAttribute(
@@ -63,11 +58,14 @@ unsafe extern "system" fn collect_front_windows(hwnd: HWND, lp: LPARAM) -> BOOL 
         ) == 0
             && cloaked != 0
         {
-            return 1;
+            return false;
         }
-        if is_ignored_class(hwnd) {
-            return 1;
-        }
+        !is_ignored_class(hwnd)
+    }
+}
+
+fn window_frame_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
         let mut r = RECT::default();
         if DwmGetWindowAttribute(
             hwnd,
@@ -77,14 +75,123 @@ unsafe extern "system" fn collect_front_windows(hwnd: HWND, lp: LPARAM) -> BOOL 
         ) != 0
         {
             if GetWindowRect(hwnd, &mut r) == 0 {
-                return 1;
+                return None;
             }
         }
         if r.right - r.left >= 40 && r.bottom - r.top >= 40 {
+            Some(r)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe extern "system" fn collect_front_windows(hwnd: HWND, lp: LPARAM) -> BOOL {
+    unsafe {
+        let ctx = &mut *(lp as *mut EnumCtx);
+        // EnumWindows iterates top-to-bottom in Z-order; stop once we reach ourselves.
+        if hwnd == ctx.self_hwnd {
+            return 0;
+        }
+        if !is_candidate_window(hwnd) {
+            return 1;
+        }
+        if let Some(r) = window_frame_rect(hwnd) {
             ctx.rects.push(r);
         }
         1
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct PerchTarget {
+    pub hwnd: HWND,
+    pub snap_y: i32,
+    pub rect: RECT,
+}
+
+struct PerchEnumCtx {
+    self_hwnd: HWND,
+    foot_x: i32,
+    foot_y: i32,
+    found: Option<PerchTarget>,
+}
+
+fn perch_match_rect(foot_x: i32, foot_y: i32, r: RECT, mon_top: i32) -> Option<i32> {
+    // Window must be wide enough for the mascot to perch cleanly and leave headroom above its top edge.
+    if r.right - r.left < 140 || r.top < mon_top + 72 {
+        return None;
+    }
+    if foot_x < r.left + 32 || foot_x > r.right - 32 {
+        return None;
+    }
+    if (foot_y - r.top).abs() <= 34 {
+        Some(r.top - TOP - EDGE + 8)
+    } else {
+        None
+    }
+}
+
+unsafe extern "system" fn collect_perch_window(hwnd: HWND, lp: LPARAM) -> BOOL {
+    unsafe {
+        let ctx = &mut *(lp as *mut PerchEnumCtx);
+        if hwnd == ctx.self_hwnd || !is_candidate_window(hwnd) {
+            return 1;
+        }
+        let Some(r) = window_frame_rect(hwnd) else {
+            return 1;
+        };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(
+            MonitorFromPoint(
+                POINT {
+                    x: ctx.foot_x,
+                    y: r.top,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            ),
+            &mut info,
+        );
+        if let Some(snap_y) = perch_match_rect(ctx.foot_x, ctx.foot_y, r, info.rcMonitor.top) {
+            ctx.found = Some(PerchTarget {
+                hwnd,
+                snap_y,
+                rect: r,
+            });
+            return 0;
+        }
+        1
+    }
+}
+
+/// Find a visible top-level window whose top edge is right beneath the mascot's feet.
+pub fn find_window_perch(self_hwnd: HWND, pos: POINT) -> Option<PerchTarget> {
+    let foot_x = pos.x + WIDTH / 2;
+    let foot_y = pos.y + TOP + EDGE - 8;
+    let mut ctx = PerchEnumCtx {
+        self_hwnd,
+        foot_x,
+        foot_y,
+        found: None,
+    };
+    unsafe {
+        EnumWindows(
+            Some(collect_perch_window),
+            (&mut ctx as *mut PerchEnumCtx) as LPARAM,
+        );
+    }
+    ctx.found
+}
+
+/// Query the current frame bounds of a window we are perched on, or `None` if it is no longer valid/visible.
+pub fn window_perch_rect(hwnd: HWND) -> Option<RECT> {
+    if !is_candidate_window(hwnd) {
+        return None;
+    }
+    window_frame_rect(hwnd)
 }
 
 unsafe extern "system" fn collect_monitors(
@@ -375,5 +482,26 @@ mod tests {
         assert!(
             find_evade_target_with_monitors(pos, mon, &[mon], &blockers, false).is_none()
         );
+    }
+
+    #[test]
+    fn perch_snaps_near_window_top_edge_with_headroom() {
+        let win = RECT {
+            left: 200,
+            top: 260,
+            right: 900,
+            bottom: 860,
+        };
+        let expected_y = win.top - TOP - EDGE + 8;
+        assert_eq!(perch_match_rect(500, 250, win, 0), Some(expected_y));
+        assert_eq!(perch_match_rect(500, 320, win, 0), None);
+        assert_eq!(perch_match_rect(210, 260, win, 0), None);
+        let too_high = RECT {
+            left: 200,
+            top: 20,
+            right: 900,
+            bottom: 600,
+        };
+        assert_eq!(perch_match_rect(500, 20, too_high, 0), None);
     }
 }
