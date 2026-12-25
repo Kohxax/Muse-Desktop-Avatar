@@ -579,8 +579,8 @@ fn detect_blink_peak(frames: &[RgbaImage], ms: u64) -> Option<usize> {
     }
     let f0 = &frames[0];
     let (w, h) = f0.dimensions();
-    let min_idx = ((180 / ms.max(1)) as usize).max(2);
-    let max_idx = ((760 / ms.max(1)) as usize).min(frames.len() - 1);
+    let min_idx = ((220 / ms.max(1)) as usize).max(2);
+    let max_idx = ((620 / ms.max(1)) as usize).min(frames.len() - 1);
     if min_idx >= max_idx {
         return None;
     }
@@ -629,7 +629,7 @@ fn detect_blink_peak(frames: &[RgbaImage], ms: u64) -> Option<usize> {
         }
         let face_diff = face_sum as f32 / face_cnt as f32;
         let lower_diff = lower_sum as f32 / lower_cnt as f32;
-        if lower_diff < 5.5 && face_diff > 1.2 {
+        if lower_diff < 4.5 && face_diff > 1.2 && face_diff > lower_diff * 1.4 {
             if best.is_none_or(|(bf, _)| face_diff > bf) {
                 best = Some((face_diff, i));
             }

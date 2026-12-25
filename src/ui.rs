@@ -877,12 +877,14 @@ pub fn run() -> Result<()> {
         // (perched_window_hwnd, rel_x_from_window_left)
         let mut perch: Option<(HWND, i32)> = None;
         let mut manual_sit = false;
-        // Calm seated video playback: rest at frame 0 with gentle blinks and occasional full play.
+        // Calm seated video playback: rest at frame 0 with gentle breathing/sway, native-speed blinks,
+        // and occasional full gestures.
         let mut sit_full_playing = false;
         let mut sit_full_began = Instant::now();
         let mut sit_next_full = Instant::now() + Duration::from_secs(3);
         let mut sit_blink_began: Option<Instant> = None;
         let mut sit_next_blink = Instant::now() + Duration::from_secs(2);
+        let mut sit_rest_weight = 1.0f32;
         let mut dodge_check = Instant::now();
         let mut occluded_since: Option<Instant> = None;
         let mut evade_cooldown = Instant::now() - Duration::from_secs(10);
@@ -1947,41 +1949,44 @@ pub fn run() -> Result<()> {
                     tilt.step(dt);
                     offset_y.step(dt);
 
-                    // Advance calm seated video scheduler (rest at frame 0 + occasional blink + occasional full gesture).
+                    // Advance calm seated video scheduler (rest at frame 0 + native-speed blink + occasional full gesture).
                     let sit_frame_override = if life == Life::Sitting {
                         if let Some(CustomMedia::Video(c)) = custom_poses.sit.as_ref() {
                             if let Some(blink_peak) = custom_poses.sit_blink_peak {
                                 if prev_visual_slot != Some(VisualSlot::Sit) {
                                     sit_full_playing = false;
                                     sit_blink_began = None;
-                                    sit_next_full = now + Duration::from_secs_f32(rng.range(1.8, 3.2));
-                                    sit_next_blink = now + Duration::from_secs_f32(rng.range(0.9, 1.7));
+                                    sit_rest_weight = 1.0;
+                                    sit_next_full = now + Duration::from_secs_f32(rng.range(3.5, 6.0));
+                                    sit_next_blink = now + Duration::from_secs_f32(rng.range(1.2, 2.4));
                                 }
                                 if sit_full_playing {
                                     let elapsed = (sit_full_began.elapsed().as_millis() as f32 * 0.90) as u64;
                                     let idx = (elapsed / c.ms) as usize;
                                     if idx >= c.frames.len() {
                                         sit_full_playing = false;
-                                        sit_next_full = now + Duration::from_secs_f32(rng.range(7.0, 14.0));
-                                        sit_next_blink = now + Duration::from_secs_f32(rng.range(2.2, 4.2));
+                                        sit_next_full = now + Duration::from_secs_f32(rng.range(6.5, 13.0));
+                                        sit_next_blink = now + Duration::from_secs_f32(rng.range(2.4, 4.4));
                                         Some(0)
                                     } else {
                                         Some(idx)
                                     }
-                                } else if now >= sit_next_full {
+                                } else if now >= sit_next_full && sit_blink_began.is_none() {
                                     sit_full_playing = true;
                                     sit_full_began = now;
-                                    sit_blink_began = None;
                                     Some(0)
                                 } else if let Some(began) = sit_blink_began {
-                                    let t = began.elapsed().as_secs_f32() / 0.36;
-                                    if t >= 1.0 {
+                                    // Play 0 -> blink_peak -> 0 at the clip's natural frame timing so blinking never jerks.
+                                    let steps = (began.elapsed().as_millis() as u64 / c.ms) as usize;
+                                    let total = blink_peak * 2;
+                                    if steps >= total {
                                         sit_blink_began = None;
                                         sit_next_blink = now + Duration::from_secs_f32(rng.range(2.6, 4.8));
                                         Some(0)
+                                    } else if steps <= blink_peak {
+                                        Some(steps)
                                     } else {
-                                        let tri = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
-                                        Some(((blink_peak as f32) * tri).round() as usize)
+                                        Some(total - steps)
                                     }
                                 } else if now >= sit_next_blink {
                                     sit_blink_began = Some(now);
@@ -1998,8 +2003,25 @@ pub fn run() -> Result<()> {
                     } else {
                         sit_full_playing = false;
                         sit_blink_began = None;
+                        sit_rest_weight = 1.0;
                         None
                     };
+
+                    // Smoothly blend resting breath/sway out during full video gestures and back in at rest.
+                    let target_rest = if life == Life::Sitting
+                        && matches!(custom_poses.sit, Some(CustomMedia::Video(_)))
+                        && sit_full_playing
+                    {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    let blend_rate = dt * 2.6;
+                    if sit_rest_weight < target_rest {
+                        sit_rest_weight = (sit_rest_weight + blend_rate).min(target_rest);
+                    } else {
+                        sit_rest_weight = (sit_rest_weight - blend_rate).max(target_rest);
+                    }
 
                     // Add gentle procedural motion for stroll / standing sleep / sitting / tickle / music vibe.
                     let mut extra_tilt = 0.0f32;
@@ -2007,14 +2029,18 @@ pub fn run() -> Result<()> {
                     let mut extra_sy = 0.0f32;
                     match life {
                         Life::Sitting => {
-                            // Keep video motion crisp during full gesture; use subtle breathing when resting/still.
-                            if matches!(custom_poses.sit, Some(CustomMedia::Video(_))) {
-                                if !sit_full_playing && custom_poses.sit_blink_peak.is_some() {
-                                    extra_sy = (state_secs * 1.25).sin() * 0.006;
+                            // Alive breathing and gentle sway at rest, smoothly fading out while full video plays.
+                            let w = if matches!(custom_poses.sit, Some(CustomMedia::Video(_))) {
+                                if custom_poses.sit_blink_peak.is_some() {
+                                    sit_rest_weight
+                                } else {
+                                    0.0
                                 }
                             } else {
-                                extra_sy = (state_secs * 1.45).sin() * 0.012;
-                            }
+                                1.0
+                            };
+                            extra_sy = (state_secs * 1.45).sin() * 0.015 * w;
+                            extra_tilt = (state_secs * 0.85).sin() * 0.020 * w;
                         }
                         Life::ReactTickle => {
                             // Giggling wiggle when tickled.
