@@ -3,9 +3,9 @@ use crate::{
     chat::{self, Event},
     control::ReactOutcome,
     dodge,
-    journal::Journal,
+    journal::{CustomAppearance, Journal},
     render::*,
-    video::{self, Clip, WalkClips},
+    video::{self, Clip, CustomMedia, CustomPoses, WalkClips},
 };
 use anyhow::{Result, ensure};
 use image::RgbaImage;
@@ -477,6 +477,7 @@ impl Spring {
 enum Life {
     Greeting,
     Idle,
+    Sitting,
     Stroll { target_x: f32, dir: f32 },
     Evade { target_x: f32, target_y: f32, dir: f32, speed: f32 },
     Hop { hops: u8, dir: f32 },
@@ -497,6 +498,7 @@ impl Life {
         match self {
             Life::Greeting | Life::NoticeReply | Life::ReactPet | Life::Hop { .. } => WAKING,
             Life::Idle
+            | Life::Sitting
             | Life::Stroll { .. }
             | Life::Evade { .. }
             | Life::Nod
@@ -511,18 +513,11 @@ impl Life {
     fn has_ground_shadow(self) -> bool {
         matches!(self.motion(), CALL_IDLE | WAKING | MAKING)
     }
-    fn walk_dir(self) -> Option<i8> {
-        match self {
-            Life::Stroll { dir, .. } | Life::Evade { dir, .. } => {
-                Some(if dir >= 0.0 { 1 } else { -1 })
-            }
-            _ => None,
-        }
-    }
     fn journal_info(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Life::Greeting => ("greeting", "挨拶", "waking"),
             Life::Idle => ("idle", "待機", "normal"),
+            Life::Sitting => ("sitting", "お座り", "relaxed"),
             Life::Stroll { .. } | Life::Evade { .. } => ("walking", "歩行", "normal"),
             Life::Hop { .. } => ("jumping", "ジャンプ", "happy"),
             Life::Nod => ("nodding", "うなずき", "normal"),
@@ -541,6 +536,7 @@ impl Life {
 enum MediaMsg {
     Motion(PathBuf, usize, Clip),
     Walk(Option<WalkClips>),
+    Poses(CustomPoses),
 }
 
 fn load_clips(dir: PathBuf, indices: Vec<usize>, out: mpsc::Sender<MediaMsg>) {
@@ -565,14 +561,16 @@ fn load_clips(dir: PathBuf, indices: Vec<usize>, out: mpsc::Sender<MediaMsg>) {
     });
 }
 
-fn load_walk(edge: u32, out: mpsc::Sender<MediaMsg>) {
+fn load_custom_media(edge: u32, out: mpsc::Sender<MediaMsg>) {
     thread::spawn(move || unsafe {
         if RoInitialize(RO_INIT_MULTITHREADED).is_err() {
             return;
         }
         if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() {
-            let clips = video::load_custom_walk(edge);
-            let _ = out.send(MediaMsg::Walk(clips));
+            let walk = video::load_custom_walk(edge);
+            let _ = out.send(MediaMsg::Walk(walk));
+            let poses = video::load_custom_poses(edge);
+            let _ = out.send(MediaMsg::Poses(poses));
             let _ = MFShutdown();
         }
         RoUninitialize();
@@ -584,25 +582,78 @@ enum FrameSource<'a> {
     Video(&'a video::Frame),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisualSlot {
+    Lift,
+    Pet,
+    Sit,
+    Sleep,
+    Walk(i8),
+    Motion(usize),
+}
+
+fn resolve_custom_media<'a>(
+    media: &'a CustomMedia,
+    base_stamp: usize,
+    elapsed_ms: u64,
+) -> (FrameSource<'a>, usize) {
+    match media {
+        CustomMedia::Still(img) => (FrameSource::Still(img), base_stamp),
+        CustomMedia::Video(c) => {
+            let idx = (elapsed_ms / c.ms) as usize % c.frames.len();
+            (FrameSource::Video(&c.frames[idx]), base_stamp + 1 + idx)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_frame<'a>(
     clips: &'a [Option<Clip>; MOTIONS.len()],
     still: &'a RgbaImage,
     sleep_still: Option<&'a RgbaImage>,
     walk_clips: Option<&'a WalkClips>,
+    custom_poses: &'a CustomPoses,
     life: Life,
+    is_dragging: bool,
+    head_pet_active: bool,
     elapsed_ms: u64,
+    pose_elapsed_ms: u64,
     ping_pong: bool,
-) -> (FrameSource<'a>, usize, bool) {
+) -> (FrameSource<'a>, usize, bool, VisualSlot) {
+    if is_dragging {
+        if let Some(media) = custom_poses.lift.as_ref() {
+            let (src, stamp) = resolve_custom_media(media, 930_000, pose_elapsed_ms);
+            return (src, stamp, false, VisualSlot::Lift);
+        }
+    }
+    if (head_pet_active || life == Life::ReactPet) && life != Life::WorkingRemote {
+        if let Some(media) = custom_poses.pet.as_ref() {
+            let (src, stamp) = resolve_custom_media(media, 920_000, pose_elapsed_ms);
+            return (src, stamp, false, VisualSlot::Pet);
+        }
+    }
+    if life == Life::Sitting {
+        if let Some(media) = custom_poses.sit.as_ref() {
+            let (src, stamp) = resolve_custom_media(media, 910_000, elapsed_ms);
+            return (src, stamp, false, VisualSlot::Sit);
+        }
+    }
     if life == Life::Dozing {
         if let Some(img) = sleep_still {
-            return (FrameSource::Still(img), 900_000, false);
+            return (FrameSource::Still(img), 900_000, false, VisualSlot::Sleep);
         }
     }
     if let Life::Stroll { dir, .. } | Life::Evade { dir, .. } = life {
         if let Some((c, flip_x)) = walk_clips.and_then(|w| w.for_dir(dir)) {
             let idx = (elapsed_ms / c.ms) as usize % c.frames.len();
             let stamp = 800_000 + if flip_x { 10_000 } else { 0 } + idx;
-            return (FrameSource::Video(&c.frames[idx]), stamp, flip_x);
+            let sign = if dir >= 0.0 { 1 } else { -1 };
+            return (
+                FrameSource::Video(&c.frames[idx]),
+                stamp,
+                flip_x,
+                VisualSlot::Walk(sign),
+            );
         }
     }
     let motion = life.motion();
@@ -618,7 +669,12 @@ fn resolve_frame<'a>(
         (motion, None)
     };
     let Some(c) = clip else {
-        return (FrameSource::Still(still), 900_001, false);
+        return (
+            FrameSource::Still(still),
+            900_001,
+            false,
+            VisualSlot::Motion(actual_motion),
+        );
     };
     let effective_ms = if ping_pong {
         let phase = elapsed_ms % 1100;
@@ -631,6 +687,7 @@ fn resolve_frame<'a>(
         FrameSource::Video(&c.frames[idx]),
         actual_motion * 10000 + idx,
         false,
+        VisualSlot::Motion(actual_motion),
     )
 }
 
@@ -753,9 +810,10 @@ pub fn run() -> Result<()> {
         let (media, frames) = mpsc::channel();
         let mut clips: [Option<Clip>; MOTIONS.len()] = Default::default();
         let mut walk_clips: Option<WalkClips> = None;
+        let mut custom_poses = CustomPoses::default();
         let load_order = vec![WAKING, CALL_IDLE, MAKING, WORKING, IDLE, CELEBRATE];
         load_clips(dir.clone(), load_order.clone(), media.clone());
-        load_walk(EDGE as u32, media.clone());
+        load_custom_media(EDGE as u32, media.clone());
 
         let (tx, events) = mpsc::channel();
         let dir_rev = dir
@@ -763,7 +821,13 @@ pub fn run() -> Result<()> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        let journal = Journal::load(dir_rev, sleep_still.is_some(), false);
+        let journal = Journal::load(
+            dir_rev,
+            CustomAppearance {
+                sleep: sleep_still.is_some(),
+                ..Default::default()
+            },
+        );
         let bg_tx = tx.clone();
         let bg_journal = journal.clone();
         thread::spawn(move || chat::run(bg_tx, bg_journal));
@@ -787,15 +851,15 @@ pub fn run() -> Result<()> {
         let mut state_began = Instant::now();
         let mut state_duration = 4.2f32;
         let mut transition: Option<(RgbaImage, Instant, bool)> = None;
+        let mut prev_visual_slot: Option<VisualSlot> = None;
+        let mut pose_began = Instant::now();
         struct DrawnState {
             img: RgbaImage,
             flip_x: bool,
-            has_walk: bool,
         }
         let mut last_drawn = DrawnState {
             img: still.clone(),
             flip_x: false,
-            has_walk: false,
         };
         let mut prev_stamp = usize::MAX;
         let mut working_ping = Instant::now();
@@ -816,6 +880,7 @@ pub fn run() -> Result<()> {
         let mut pet_deep = 0.0f32;
         let mut pet_spark = 0.0f32;
         let mut last_pet_input = Instant::now() - Duration::from_secs(10);
+        let mut last_head_pet = Instant::now() - Duration::from_secs(10);
         let mut poke_streak = 0u32;
         let mut last_poke = Instant::now() - Duration::from_secs(10);
 
@@ -824,16 +889,7 @@ pub fn run() -> Result<()> {
                            duration: f32,
                            state_began: &mut Instant,
                            state_duration: &mut f32,
-                           transition: &mut Option<(RgbaImage, Instant, bool)>,
-                           last_drawn: &DrawnState,
                            dirty: &mut bool| {
-            let walk_changed = last_drawn.has_walk && life.walk_dir() != new_life.walk_dir();
-            let visual_changed = life.motion() != new_life.motion()
-                || (*life == Life::Dozing) != (new_life == Life::Dozing)
-                || walk_changed;
-            if visual_changed {
-                *transition = Some((last_drawn.img.clone(), Instant::now(), last_drawn.flip_x));
-            }
             *life = new_life;
             *state_began = Instant::now();
             *state_duration = duration;
@@ -861,7 +917,7 @@ pub fn run() -> Result<()> {
                                 if manual {
                                     syncing = false;
                                     sleep_still = video::load_custom_still("sleep", EDGE as u32);
-                                    load_walk(EDGE as u32, media.clone());
+                                    load_custom_media(EDGE as u32, media.clone());
                                     prev_stamp = usize::MAX;
                                     dirty = true;
                                 }
@@ -905,8 +961,13 @@ pub fn run() -> Result<()> {
                                             .to_string();
                                         j.set_appearance(
                                             rev,
-                                            sleep_still.is_some(),
-                                            walk_clips.is_some(),
+                                            CustomAppearance {
+                                                sleep: sleep_still.is_some(),
+                                                walk: walk_clips.is_some(),
+                                                sit: custom_poses.sit.is_some(),
+                                                pet: custom_poses.pet.is_some(),
+                                                lift: custom_poses.lift.is_some(),
+                                            },
                                         );
                                     }
                                     scale_y.vel += 1.4;
@@ -951,8 +1012,6 @@ pub fn run() -> Result<()> {
                                                 4.6,
                                                 &mut state_began,
                                                 &mut state_duration,
-                                                &mut transition,
-                                                &last_drawn,
                                                 &mut dirty,
                                             );
                                             offset_y.vel -= 55.0;
@@ -980,8 +1039,6 @@ pub fn run() -> Result<()> {
                                                 5.0,
                                                 &mut state_began,
                                                 &mut state_duration,
-                                                &mut transition,
-                                                &last_drawn,
                                                 &mut dirty,
                                             );
                                             offset_y.vel -= 70.0;
@@ -1010,8 +1067,6 @@ pub fn run() -> Result<()> {
                                                 1.45,
                                                 &mut state_began,
                                                 &mut state_duration,
-                                                &mut transition,
-                                                &last_drawn,
                                                 &mut dirty,
                                             );
                                             let px = WIDTH as f32 * 0.5 + rng.range(-24.0, 24.0);
@@ -1037,8 +1092,6 @@ pub fn run() -> Result<()> {
                                                     0.0,
                                                     &mut state_began,
                                                     &mut state_duration,
-                                                    &mut transition,
-                                                    &last_drawn,
                                                     &mut dirty,
                                                 );
                                                 ReactOutcome::Accepted(kind)
@@ -1057,8 +1110,6 @@ pub fn run() -> Result<()> {
                                                     3.8,
                                                     &mut state_began,
                                                     &mut state_duration,
-                                                    &mut transition,
-                                                    &last_drawn,
                                                     &mut dirty,
                                                 );
                                                 offset_y.vel -= 50.0;
@@ -1091,8 +1142,6 @@ pub fn run() -> Result<()> {
                                         60.0,
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 }
@@ -1104,8 +1153,6 @@ pub fn run() -> Result<()> {
                                     5.2,
                                     &mut state_began,
                                     &mut state_duration,
-                                    &mut transition,
-                                    &last_drawn,
                                     &mut dirty,
                                 );
                                 offset_y.vel -= 70.0;
@@ -1141,9 +1188,28 @@ pub fn run() -> Result<()> {
                             }
                             MediaMsg::Walk(w) => {
                                 walk_clips = w;
-                                last_drawn.has_walk = walk_clips.is_some();
                                 if let Ok(mut j) = journal.lock() {
-                                    j.set_custom_walk(walk_clips.is_some());
+                                    j.set_custom(CustomAppearance {
+                                        sleep: sleep_still.is_some(),
+                                        walk: walk_clips.is_some(),
+                                        sit: custom_poses.sit.is_some(),
+                                        pet: custom_poses.pet.is_some(),
+                                        lift: custom_poses.lift.is_some(),
+                                    });
+                                }
+                                prev_stamp = usize::MAX;
+                                dirty = true;
+                            }
+                            MediaMsg::Poses(p) => {
+                                custom_poses = p;
+                                if let Ok(mut j) = journal.lock() {
+                                    j.set_custom(CustomAppearance {
+                                        sleep: sleep_still.is_some(),
+                                        walk: walk_clips.is_some(),
+                                        sit: custom_poses.sit.is_some(),
+                                        pet: custom_poses.pet.is_some(),
+                                        lift: custom_poses.lift.is_some(),
+                                    });
                                 }
                                 prev_stamp = usize::MAX;
                                 dirty = true;
@@ -1182,8 +1248,10 @@ pub fn run() -> Result<()> {
                     let state_secs = state_began.elapsed().as_secs_f32();
 
                     // Check if a foreground window is covering the mascot and step aside if needed.
-                    let can_dodge_life = matches!(life, Life::Idle | Life::Stroll { .. } | Life::Playing)
-                        || (life == Life::Dozing && state_duration > 0.0);
+                    let can_dodge_life = matches!(
+                        life,
+                        Life::Idle | Life::Sitting | Life::Stroll { .. } | Life::Playing
+                    ) || (life == Life::Dozing && state_duration > 0.0);
                     if autonomy
                         && !topmost
                         && !is_dragging
@@ -1237,8 +1305,6 @@ pub fn run() -> Result<()> {
                                                 rng.range(14.0, 26.0),
                                                 &mut state_began,
                                                 &mut state_duration,
-                                                &mut transition,
-                                                &last_drawn,
                                                 &mut dirty,
                                             );
                                         } else {
@@ -1260,8 +1326,6 @@ pub fn run() -> Result<()> {
                                                 (dist / speed + 3.0).clamp(2.0, 45.0),
                                                 &mut state_began,
                                                 &mut state_duration,
-                                                &mut transition,
-                                                &last_drawn,
                                                 &mut dirty,
                                             );
                                         }
@@ -1303,12 +1367,15 @@ pub fn run() -> Result<()> {
                                         (Life::Dozing, rng.range(50.0, 95.0))
                                     } else {
                                         let r = rng.f32();
-                                        let doze_p = if late_night { 0.26 } else { 0.10 };
+                                        let doze_p = if late_night { 0.24 } else { 0.09 };
+                                        let sit_p = if custom_poses.sit.is_some() { 0.28 } else { 0.0 };
                                         if r < doze_p {
                                             (Life::Dozing, rng.range(30.0, 60.0))
-                                        } else if r < doze_p + 0.26 && clips[MAKING].is_some() {
+                                        } else if r < doze_p + sit_p {
+                                            (Life::Sitting, rng.range(22.0, 45.0))
+                                        } else if r < doze_p + sit_p + 0.20 && clips[MAKING].is_some() {
                                             (Life::Playing, rng.range(10.0, 15.0))
-                                        } else if r < doze_p + 0.56 {
+                                        } else if r < doze_p + sit_p + 0.46 {
                                             let mon = monitor_info(pos).rcMonitor;
                                             let side_pad = (WIDTH - EDGE) / 2;
                                             let span = if walk_clips.is_some() { 135 } else { 90 };
@@ -1335,7 +1402,7 @@ pub fn run() -> Result<()> {
                                                 },
                                                 dur,
                                             )
-                                        } else if r < doze_p + 0.76 {
+                                        } else if r < doze_p + sit_p + 0.64 {
                                             let hops = match rng.next_u32() % 5 {
                                                 0 => 1,
                                                 4 => 3,
@@ -1367,8 +1434,26 @@ pub fn run() -> Result<()> {
                                         next.1,
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
+                                        &mut dirty,
+                                    );
+                                }
+                            }
+                            Life::Sitting => {
+                                if autonomy && state_secs >= state_duration {
+                                    let idle_s = user_idle_secs();
+                                    let hour = local_hour();
+                                    let late_night = !(6..23).contains(&hour);
+                                    let next = if idle_s > 180.0 || (late_night && rng.f32() < 0.32) {
+                                        (Life::Dozing, rng.range(40.0, 80.0))
+                                    } else {
+                                        (Life::Idle, rng.range(10.0, 18.0))
+                                    };
+                                    switch_life(
+                                        &mut life,
+                                        next.0,
+                                        next.1,
+                                        &mut state_began,
+                                        &mut state_duration,
                                         &mut dirty,
                                     );
                                 }
@@ -1405,8 +1490,6 @@ pub fn run() -> Result<()> {
                                         rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 } else {
@@ -1470,8 +1553,6 @@ pub fn run() -> Result<()> {
                                         rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 } else {
@@ -1503,8 +1584,6 @@ pub fn run() -> Result<()> {
                                         rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 }
@@ -1531,8 +1610,6 @@ pub fn run() -> Result<()> {
                                         3.6,
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 }
@@ -1557,8 +1634,6 @@ pub fn run() -> Result<()> {
                                         rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 }
@@ -1582,8 +1657,6 @@ pub fn run() -> Result<()> {
                                         rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 }
@@ -1605,8 +1678,6 @@ pub fn run() -> Result<()> {
                                         rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 }
@@ -1641,6 +1712,9 @@ pub fn run() -> Result<()> {
                     let mut extra_y = 0.0f32;
                     let mut extra_sy = 0.0f32;
                     match life {
+                        Life::Sitting => {
+                            extra_sy = (state_secs * 1.45).sin() * 0.012;
+                        }
                         Life::Stroll { dir, .. } => {
                             if walk_clips.is_none() {
                                 let phase = state_secs * 5.6;
@@ -1746,16 +1820,28 @@ pub fn run() -> Result<()> {
                     } else {
                         (state_began.elapsed().as_millis() as f32 * speed) as u64
                     };
+                    let head_pet_active = last_head_pet.elapsed() < Duration::from_millis(1100);
+                    let pose_elapsed_ms = pose_began.elapsed().as_millis() as u64;
                     let ping_pong = life == Life::NoticeReply && elapsed_ms >= 1400;
-                    let (frame, stamp, flip_x) = resolve_frame(
+                    let (frame, stamp, flip_x, slot) = resolve_frame(
                         &clips,
                         &still,
                         sleep_still.as_ref(),
                         walk_clips.as_ref(),
+                        &custom_poses,
                         life,
+                        is_dragging,
+                        head_pet_active,
                         elapsed_ms,
+                        pose_elapsed_ms,
                         ping_pong,
                     );
+                    if prev_visual_slot.is_some_and(|prev| prev != slot) {
+                        transition = Some((last_drawn.img.clone(), Instant::now(), last_drawn.flip_x));
+                        pose_began = Instant::now();
+                        dirty = true;
+                    }
+                    prev_visual_slot = Some(slot);
 
                     let sy = (scale_y.val + extra_sy).clamp(0.76, 1.22);
                     let sx = (1.0 / sy.sqrt()).clamp(0.84, 1.18);
@@ -1766,7 +1852,11 @@ pub fn run() -> Result<()> {
                         offset_x: 0.0,
                         offset_y: (offset_y.val + extra_y).clamp(-56.0, 12.0),
                         flip_x,
-                        shadow: if life.has_ground_shadow() { 1.0 } else { 0.0 },
+                        shadow: if life.has_ground_shadow() && !is_dragging {
+                            1.0
+                        } else {
+                            0.0
+                        },
                     };
 
                     let blend_t = transition.as_ref().map(|(_, began, _)| {
@@ -1816,9 +1906,11 @@ pub fn run() -> Result<()> {
                         if dx.abs() + dy.abs() > 5 || *moved {
                             if !*moved {
                                 *moved = true;
+                                pose_began = Instant::now();
                                 if matches!(
                                     life,
-                                    Life::Stroll { .. }
+                                    Life::Sitting
+                                        | Life::Stroll { .. }
                                         | Life::Evade { .. }
                                         | Life::Hop { .. }
                                         | Life::Dozing
@@ -1829,8 +1921,6 @@ pub fn run() -> Result<()> {
                                         rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
-                                        &mut transition,
-                                        &last_drawn,
                                         &mut dirty,
                                     );
                                 }
@@ -1866,6 +1956,9 @@ pub fn run() -> Result<()> {
                             let local_y = (p.y - pos.y) as f32;
                             let in_head = local_y < (TOP + EDGE / 2) as f32;
                             let fast = dist > 26.0;
+                            if in_head && !fast {
+                                last_head_pet = Instant::now();
+                            }
 
                             tilt.vel += (dx as f32 * 0.022).clamp(-0.65, 0.65);
                             if fast {
@@ -1886,8 +1979,6 @@ pub fn run() -> Result<()> {
                                     4.0,
                                     &mut state_began,
                                     &mut state_duration,
-                                    &mut transition,
-                                    &last_drawn,
                                     &mut dirty,
                                 );
                                 offset_y.vel -= 45.0;
@@ -1922,8 +2013,6 @@ pub fn run() -> Result<()> {
                                     4.2,
                                     &mut state_began,
                                     &mut state_duration,
-                                    &mut transition,
-                                    &last_drawn,
                                     &mut dirty,
                                 );
                                 offset_y.vel -= 55.0;
@@ -1949,8 +2038,6 @@ pub fn run() -> Result<()> {
                                     5.0,
                                     &mut state_began,
                                     &mut state_duration,
-                                    &mut transition,
-                                    &last_drawn,
                                     &mut dirty,
                                 );
                                 offset_y.vel -= 70.0;
@@ -2020,8 +2107,6 @@ pub fn run() -> Result<()> {
                                     next.1,
                                     &mut state_began,
                                     &mut state_duration,
-                                    &mut transition,
-                                    &last_drawn,
                                     &mut dirty,
                                 );
                             }
@@ -2071,8 +2156,6 @@ pub fn run() -> Result<()> {
                             4.2,
                             &mut state_began,
                             &mut state_duration,
-                            &mut transition,
-                            &last_drawn,
                             &mut dirty,
                         );
                         offset_y.vel -= 55.0;
@@ -2104,8 +2187,6 @@ pub fn run() -> Result<()> {
                             3.6,
                             &mut state_began,
                             &mut state_duration,
-                            &mut transition,
-                            &last_drawn,
                             &mut dirty,
                         );
                         offset_y.vel -= 45.0;
@@ -2117,8 +2198,6 @@ pub fn run() -> Result<()> {
                             0.0,
                             &mut state_began,
                             &mut state_duration,
-                            &mut transition,
-                            &last_drawn,
                             &mut dirty,
                         );
                     }
@@ -2156,8 +2235,6 @@ pub fn run() -> Result<()> {
                             20.0,
                             &mut state_began,
                             &mut state_duration,
-                            &mut transition,
-                            &last_drawn,
                             &mut dirty,
                         );
                     }

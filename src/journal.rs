@@ -68,12 +68,7 @@ pub fn parse_iso8601_unix(input: &str) -> Option<u64> {
     if b.len() < 19 {
         return None;
     }
-    if b[4] != b'-'
-        || b[7] != b'-'
-        || !(b[10] == b'T' || b[10] == b' ')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
+    if b[4] != b'-' || b[7] != b'-' || !(b[10] == b'T' || b[10] == b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
     let y: i32 = s[0..4].parse().ok()?;
@@ -169,6 +164,15 @@ struct ActivePet {
     dist_accum: f32,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct CustomAppearance {
+    pub sleep: bool,
+    pub walk: bool,
+    pub sit: bool,
+    pub pet: bool,
+    pub lift: bool,
+}
+
 pub struct Journal {
     app_started_at: u64,
     activity: String,
@@ -176,8 +180,7 @@ pub struct Journal {
     expression: String,
     state_since: u64,
     avatar_revision: String,
-    custom_sleep_enabled: bool,
-    custom_walk_enabled: bool,
+    custom: CustomAppearance,
     last_pet_at: Option<u64>,
     last_poke_at: Option<u64>,
     daily: BTreeMap<String, DailyStats>,
@@ -204,12 +207,7 @@ fn read_outfit_note() -> Option<String> {
 }
 
 impl Journal {
-    fn new_empty(
-        avatar_revision: String,
-        custom_sleep_enabled: bool,
-        custom_walk_enabled: bool,
-        persist: bool,
-    ) -> Self {
+    fn new_empty(avatar_revision: String, custom: CustomAppearance, persist: bool) -> Self {
         let now = now_unix();
         Self {
             app_started_at: now,
@@ -218,8 +216,7 @@ impl Journal {
             expression: "waking".into(),
             state_since: now,
             avatar_revision,
-            custom_sleep_enabled,
-            custom_walk_enabled,
+            custom,
             last_pet_at: None,
             last_poke_at: None,
             daily: BTreeMap::new(),
@@ -269,17 +266,8 @@ impl Journal {
         }
     }
 
-    pub fn load(
-        avatar_revision: String,
-        custom_sleep_enabled: bool,
-        custom_walk_enabled: bool,
-    ) -> SharedJournal {
-        let mut j = Self::new_empty(
-            avatar_revision,
-            custom_sleep_enabled,
-            custom_walk_enabled,
-            true,
-        );
+    pub fn load(avatar_revision: String, custom: CustomAppearance) -> SharedJournal {
+        let mut j = Self::new_empty(avatar_revision, custom, true);
         if let Some(path) = store_path()
             && let Ok(text) = fs::read_to_string(path)
             && let Ok(v) = serde_json::from_str::<Value>(&text)
@@ -289,19 +277,13 @@ impl Journal {
         Arc::new(Mutex::new(j))
     }
 
-    pub fn set_appearance(
-        &mut self,
-        avatar_revision: String,
-        custom_sleep_enabled: bool,
-        custom_walk_enabled: bool,
-    ) {
+    pub fn set_appearance(&mut self, avatar_revision: String, custom: CustomAppearance) {
         self.avatar_revision = avatar_revision;
-        self.custom_sleep_enabled = custom_sleep_enabled;
-        self.custom_walk_enabled = custom_walk_enabled;
+        self.custom = custom;
     }
 
-    pub fn set_custom_walk(&mut self, enabled: bool) {
-        self.custom_walk_enabled = enabled;
+    pub fn set_custom(&mut self, custom: CustomAppearance) {
+        self.custom = custom;
     }
 
     pub fn set_state(&mut self, activity: &str, label_ja: &str, expression: &str) {
@@ -329,6 +311,7 @@ impl Journal {
                 }
             }
             _ => {
+                // Close previous session if any, then start a new one.
                 self.commit_active_pet();
                 self.active_pet = Some(ActivePet {
                     id: Uuid::new_v4().to_string(),
@@ -546,8 +529,11 @@ impl Journal {
                 "expression": self.expression,
                 "outfit": read_outfit_note(),
                 "avatar_revision": self.avatar_revision,
-                "custom_sleep_enabled": self.custom_sleep_enabled,
-                "custom_walk_enabled": self.custom_walk_enabled,
+                "custom_sleep_enabled": self.custom.sleep,
+                "custom_walk_enabled": self.custom.walk,
+                "custom_sit_enabled": self.custom.sit,
+                "custom_pet_enabled": self.custom.pet,
+                "custom_lift_enabled": self.custom.lift,
             },
             "last_interaction": {
                 "pet_at": self.last_pet_at.map(format_jst_iso),
@@ -579,10 +565,7 @@ mod tests {
         let ts = 1_798_174_020u64; // 2026-12-25T13:47:00+09:00
         let formatted = format_jst_iso(ts);
         assert_eq!(parse_iso8601_unix(&formatted), Some(ts));
-        assert_eq!(
-            parse_iso8601_unix("2026-12-25T21:07:00+09:00"),
-            parse_iso8601_unix("2026-12-25T12:07:00Z")
-        );
+        assert_eq!(parse_iso8601_unix("2026-12-25T21:07:00+09:00"), parse_iso8601_unix("2026-12-25T12:07:00Z"));
         assert_eq!(
             parse_iso8601_unix("2026-12-25T21:07:00.123+09:00"),
             parse_iso8601_unix("2026-12-25T21:07:00+09:00")
@@ -592,7 +575,7 @@ mod tests {
 
     #[test]
     fn status_includes_daily_jst_uuids_and_since_filter() {
-        let mut j = Journal::new_empty("rev1".into(), false, false, false);
+        let mut j = Journal::new_empty("rev1".into(), CustomAppearance::default(), false);
         let day1 = parse_iso8601_unix("2026-12-24T10:00:00+09:00").unwrap();
         let day2 = parse_iso8601_unix("2026-12-25T15:00:00+09:00").unwrap();
         let now = parse_iso8601_unix("2026-12-25T21:07:00+09:00").unwrap();
@@ -629,7 +612,7 @@ mod tests {
 
     #[test]
     fn retains_up_to_100_sessions_and_restores_legacy_ids() {
-        let mut j = Journal::new_empty("rev1".into(), false, false, false);
+        let mut j = Journal::new_empty("rev1".into(), CustomAppearance::default(), false);
         let base = parse_iso8601_unix("2026-12-25T00:00:00+09:00").unwrap();
         for i in 0..105u64 {
             j.on_pet_motion_at(base + i * 20, 50.0);
@@ -642,7 +625,7 @@ mod tests {
                 {"started_at": base, "duration_sec": 5, "count": 3}
             ]
         });
-        let mut j2 = Journal::new_empty("rev1".into(), false, false, false);
+        let mut j2 = Journal::new_empty("rev1".into(), CustomAppearance::default(), false);
         j2.load_from_json(&legacy);
         assert_eq!(j2.recent_pet_sessions.len(), 1);
         assert_eq!(

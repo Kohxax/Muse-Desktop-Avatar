@@ -12,6 +12,10 @@ const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 // Target full-body proportions matched to `still.png` / `waking` / `making_something`.
 const FULL_BODY_HEIGHT_RATIO: f32 = 0.935;
 const FULL_BODY_BOTTOM_RATIO: f32 = 0.037;
+// Seated poses naturally occupy less vertical height while keeping head scale consistent.
+const SIT_BODY_HEIGHT_RATIO: f32 = 0.78;
+const LIFT_BODY_HEIGHT_RATIO: f32 = 0.91;
+const LIFT_BODY_BOTTOM_RATIO: f32 = 0.05;
 
 struct Reader {
     source: IMFSourceReader,
@@ -346,20 +350,38 @@ fn non_transparent_bounds(img: &RgbaImage, alpha_min: u8) -> Option<(u32, u32, u
     }
 }
 
-fn fit_full_body(img: &RgbaImage, bounds: (u32, u32, u32, u32), edge: u32, filter: FilterType) -> RgbaImage {
+fn fit_body(
+    img: &RgbaImage,
+    bounds: (u32, u32, u32, u32),
+    edge: u32,
+    height_ratio: f32,
+    bottom_ratio: f32,
+    filter: FilterType,
+) -> RgbaImage {
     let (bx, by, bw, bh) = bounds;
-    let scale = ((edge as f32 * FULL_BODY_HEIGHT_RATIO) / bh as f32)
+    let scale = ((edge as f32 * height_ratio) / bh as f32)
         .min((edge as f32 * 0.96) / bw as f32);
     let rw = ((bw as f32 * scale).round() as u32).clamp(1, edge);
     let rh = ((bh as f32 * scale).round() as u32).clamp(1, edge);
     let dst_x = (edge - rw) / 2;
-    let bottom_margin = (edge as f32 * FULL_BODY_BOTTOM_RATIO).round() as u32;
+    let bottom_margin = (edge as f32 * bottom_ratio).round() as u32;
     let dst_y = edge.saturating_sub(rh + bottom_margin);
     let cropped = crop_imm(img, bx, by, bw, bh).to_image();
     let scaled = resize(&cropped, rw, rh, filter);
     let mut canvas = RgbaImage::new(edge, edge);
     overlay(&mut canvas, &scaled, dst_x as i64, dst_y as i64);
     canvas
+}
+
+fn fit_full_body(img: &RgbaImage, bounds: (u32, u32, u32, u32), edge: u32, filter: FilterType) -> RgbaImage {
+    fit_body(
+        img,
+        bounds,
+        edge,
+        FULL_BODY_HEIGHT_RATIO,
+        FULL_BODY_BOTTOM_RATIO,
+        filter,
+    )
 }
 
 fn fit_closeup(img: &RgbaImage, edge: u32, scale: f32, fade_bottom_px: u32) -> RgbaImage {
@@ -474,9 +496,14 @@ pub fn decode(dir: &Path, name: &str, edge: u32) -> Result<Clip> {
 }
 
 /// Load a custom still image from `%LOCALAPPDATA%\Muse-Desktop\custom\{name}.{png,webp,jpg,jpeg}`.
-/// Automatically removes solid white or black backgrounds and aligns full-body height & feet.
-pub fn load_custom_still(name: &str, edge: u32) -> Option<RgbaImage> {
-    let dir = account::directory().ok()?.join("custom");
+/// Automatically removes solid white or black backgrounds and aligns body height & bottom anchor.
+fn load_custom_still_ex(
+    dir: &Path,
+    name: &str,
+    edge: u32,
+    height_ratio: f32,
+    bottom_ratio: f32,
+) -> Option<RgbaImage> {
     let path = ["png", "webp", "jpg", "jpeg"]
         .into_iter()
         .map(|ext| dir.join(format!("{name}.{ext}")))
@@ -510,7 +537,120 @@ pub fn load_custom_still(name: &str, edge: u32) -> Option<RgbaImage> {
         }
     }
     let bounds = non_transparent_bounds(&img, 32).unwrap_or((0, 0, w, h));
-    Some(fit_full_body(&img, bounds, edge, FilterType::Lanczos3))
+    Some(fit_body(
+        &img,
+        bounds,
+        edge,
+        height_ratio,
+        bottom_ratio,
+        FilterType::Lanczos3,
+    ))
+}
+
+pub fn load_custom_still(name: &str, edge: u32) -> Option<RgbaImage> {
+    let dir = account::directory().ok()?.join("custom");
+    load_custom_still_ex(
+        &dir,
+        name,
+        edge,
+        FULL_BODY_HEIGHT_RATIO,
+        FULL_BODY_BOTTOM_RATIO,
+    )
+}
+
+pub enum CustomMedia {
+    Still(RgbaImage),
+    Video(Clip),
+}
+
+#[derive(Default)]
+pub struct CustomPoses {
+    pub sit: Option<CustomMedia>,
+    pub pet: Option<CustomMedia>,
+    pub lift: Option<CustomMedia>,
+}
+
+fn decode_custom_pose_video(
+    path: &Path,
+    edge: u32,
+    height_ratio: f32,
+    bottom_ratio: f32,
+) -> Result<Clip> {
+    let raw = decode_raw_frames(path)?;
+    let max_work = (edge * 2).max(420);
+    let mut matted = Vec::with_capacity(raw.len());
+    for (_, src) in &raw {
+        let mut img = if src.width() > max_work || src.height() > max_work {
+            let s = max_work as f32 / src.width().max(src.height()) as f32;
+            let nw = (src.width() as f32 * s).round().max(1.0) as u32;
+            let nh = (src.height() as f32 * s).round().max(1.0) as u32;
+            resize(src, nw, nh, FilterType::Triangle)
+        } else {
+            src.clone()
+        };
+        matte_custom_video_frame(&mut img);
+        matted.push(img);
+    }
+    let fitted = fit_body_sequence(
+        &matted,
+        None,
+        edge,
+        height_ratio,
+        bottom_ratio,
+        FilterType::Lanczos3,
+    );
+    let span = (raw.last().unwrap().0 - raw.first().unwrap().0).max(1) as u64;
+    let ms = (span / (raw.len() - 1).max(1) as u64).clamp(16, 120);
+    let frames = fitted.into_iter().map(Frame::pack).collect();
+    Ok(Clip { frames, ms })
+}
+
+fn load_custom_pose_slot(
+    dir: &Path,
+    name: &str,
+    edge: u32,
+    height_ratio: f32,
+    bottom_ratio: f32,
+) -> Option<CustomMedia> {
+    let mp4 = dir.join(format!("{name}.mp4"));
+    if mp4.exists() {
+        if let Ok(clip) = decode_custom_pose_video(&mp4, edge, height_ratio, bottom_ratio) {
+            return Some(CustomMedia::Video(clip));
+        }
+    }
+    load_custom_still_ex(dir, name, edge, height_ratio, bottom_ratio).map(CustomMedia::Still)
+}
+
+/// Load custom pose assets (`sit`, `pet`, `lift`) from `%LOCALAPPDATA%\Muse-Desktop\custom\`.
+/// Each slot accepts either `{name}.mp4` (priority) or `{name}.{png,webp,jpg,jpeg}`.
+pub fn load_custom_poses(edge: u32) -> CustomPoses {
+    let Ok(root) = account::directory() else {
+        return CustomPoses::default();
+    };
+    let dir = root.join("custom");
+    CustomPoses {
+        sit: load_custom_pose_slot(
+            &dir,
+            "sit",
+            edge,
+            SIT_BODY_HEIGHT_RATIO,
+            FULL_BODY_BOTTOM_RATIO,
+        ),
+        pet: load_custom_pose_slot(
+            &dir,
+            "pet",
+            edge,
+            FULL_BODY_HEIGHT_RATIO,
+            FULL_BODY_BOTTOM_RATIO,
+        ),
+        lift: load_custom_pose_slot(
+            &dir,
+            "lift",
+            edge,
+            LIFT_BODY_HEIGHT_RATIO,
+            LIFT_BODY_BOTTOM_RATIO,
+        ),
+    }
 }
 
 pub struct WalkClips {
@@ -583,10 +723,12 @@ fn blend_rgba_premul(a: &RgbaImage, b: &RgbaImage, t: f32) -> RgbaImage {
     out
 }
 
-fn fit_full_body_sequence(
+fn fit_body_sequence(
     frames: &[RgbaImage],
     drift_range: Option<(usize, usize)>,
     edge: u32,
+    height_ratio: f32,
+    bottom_ratio: f32,
     filter: FilterType,
 ) -> Vec<RgbaImage> {
     let mut heights = Vec::with_capacity(frames.len());
@@ -645,10 +787,10 @@ fn fit_full_body_sequence(
     let union_w = (max_x_all - min_x_all + 1).max(max_w) as f32;
     let union_h = (ground_y - min_y_all + 1) as f32;
 
-    // Match resting full-body height while preventing any bounced frame from clipping at top/sides.
-    let bottom_margin = (edge as f32 * FULL_BODY_BOTTOM_RATIO).round();
+    // Match resting body height while preventing any bounced frame from clipping at top/sides.
+    let bottom_margin = (edge as f32 * bottom_ratio).round();
     let max_avail_h = (edge as f32 - bottom_margin - 2.0).max(1.0);
-    let scale = ((edge as f32 * FULL_BODY_HEIGHT_RATIO) / ref_h)
+    let scale = ((edge as f32 * height_ratio) / ref_h)
         .min(max_avail_h / union_h)
         .min((edge as f32 * 0.96) / union_w);
 
@@ -865,7 +1007,14 @@ fn build_walk_clip_from_range(
     } else {
         None
     };
-    let fitted = fit_full_body_sequence(&matted, drift_range, edge, FilterType::Lanczos3);
+    let fitted = fit_body_sequence(
+        &matted,
+        drift_range,
+        edge,
+        FULL_BODY_HEIGHT_RATIO,
+        FULL_BODY_BOTTOM_RATIO,
+        FilterType::Lanczos3,
+    );
     let mut cycle: Vec<RgbaImage> = fitted[offset..offset + len].to_vec();
 
     if k > 0 && offset >= k {
