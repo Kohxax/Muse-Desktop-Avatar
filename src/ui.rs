@@ -635,6 +635,12 @@ fn resolve_custom_media<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+enum SitFrame {
+    Clip(usize),
+    Blink(usize),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_frame<'a>(
     clips: &'a [Option<Clip>; MOTIONS.len()],
@@ -647,7 +653,7 @@ fn resolve_frame<'a>(
     head_pet_active: bool,
     elapsed_ms: u64,
     pose_elapsed_ms: u64,
-    sit_frame_override: Option<usize>,
+    sit_frame_override: Option<SitFrame>,
     ping_pong: bool,
 ) -> (FrameSource<'a>, usize, bool, VisualSlot) {
     if is_dragging {
@@ -665,9 +671,17 @@ fn resolve_frame<'a>(
     if life == Life::Sitting {
         if let Some(media) = custom_poses.sit.as_ref() {
             let (src, stamp) = match (media, sit_frame_override) {
-                (CustomMedia::Video(c), Some(idx)) => {
+                (CustomMedia::Video(c), Some(SitFrame::Clip(idx))) => {
                     let idx = idx.min(c.frames.len() - 1);
                     (FrameSource::Video(&c.frames[idx]), 910_001 + idx)
+                }
+                (CustomMedia::Video(_), Some(SitFrame::Blink(bidx)))
+                    if bidx < custom_poses.sit_blink_frames.len() =>
+                {
+                    (
+                        FrameSource::Video(&custom_poses.sit_blink_frames[bidx]),
+                        915_000 + bidx,
+                    )
                 }
                 _ => resolve_custom_media(media, 910_000, elapsed_ms),
             };
@@ -1949,53 +1963,58 @@ pub fn run() -> Result<()> {
                     tilt.step(dt);
                     offset_y.step(dt);
 
-                    // Advance calm seated video scheduler (rest at frame 0 + native-speed blink + occasional full gesture).
-                    let sit_frame_override = if life == Life::Sitting {
+                    // Advance calm seated video scheduler (rest at frame 0 + head-still pure eye blinks + occasional full gesture).
+                    let calm_sit_video = life == Life::Sitting
+                        && matches!(custom_poses.sit, Some(CustomMedia::Video(ref c)) if (c.frames.len() as u64).saturating_mul(c.ms) >= 2500);
+                    let sit_frame_override = if calm_sit_video {
                         if let Some(CustomMedia::Video(c)) = custom_poses.sit.as_ref() {
-                            if let Some(blink_peak) = custom_poses.sit_blink_peak {
-                                if prev_visual_slot != Some(VisualSlot::Sit) {
+                            if prev_visual_slot != Some(VisualSlot::Sit) {
+                                sit_full_playing = false;
+                                sit_blink_began = None;
+                                sit_rest_weight = 1.0;
+                                sit_next_full = now + Duration::from_secs_f32(rng.range(3.5, 6.0));
+                                sit_next_blink = now + Duration::from_secs_f32(rng.range(1.4, 2.8));
+                            }
+                            let n_blink = custom_poses.sit_blink_frames.len();
+                            if sit_full_playing {
+                                let elapsed = (sit_full_began.elapsed().as_millis() as f32 * 0.90) as u64;
+                                let idx = (elapsed / c.ms) as usize;
+                                if idx >= c.frames.len() {
                                     sit_full_playing = false;
-                                    sit_blink_began = None;
-                                    sit_rest_weight = 1.0;
-                                    sit_next_full = now + Duration::from_secs_f32(rng.range(3.5, 6.0));
-                                    sit_next_blink = now + Duration::from_secs_f32(rng.range(1.2, 2.4));
+                                    sit_next_full = now + Duration::from_secs_f32(rng.range(6.5, 13.0));
+                                    sit_next_blink = now + Duration::from_secs_f32(rng.range(2.4, 4.4));
+                                    Some(SitFrame::Clip(0))
+                                } else {
+                                    Some(SitFrame::Clip(idx))
                                 }
-                                if sit_full_playing {
-                                    let elapsed = (sit_full_began.elapsed().as_millis() as f32 * 0.90) as u64;
-                                    let idx = (elapsed / c.ms) as usize;
-                                    if idx >= c.frames.len() {
-                                        sit_full_playing = false;
-                                        sit_next_full = now + Duration::from_secs_f32(rng.range(6.5, 13.0));
-                                        sit_next_blink = now + Duration::from_secs_f32(rng.range(2.4, 4.4));
-                                        Some(0)
-                                    } else {
-                                        Some(idx)
-                                    }
-                                } else if now >= sit_next_full && sit_blink_began.is_none() {
-                                    sit_full_playing = true;
-                                    sit_full_began = now;
-                                    Some(0)
-                                } else if let Some(began) = sit_blink_began {
-                                    // Play 0 -> blink_peak -> 0 at the clip's natural frame timing so blinking never jerks.
-                                    let steps = (began.elapsed().as_millis() as u64 / c.ms) as usize;
-                                    let total = blink_peak * 2;
-                                    if steps >= total {
+                            } else if now >= sit_next_full && sit_blink_began.is_none() {
+                                sit_full_playing = true;
+                                sit_full_began = now;
+                                Some(SitFrame::Clip(0))
+                            } else if n_blink > 0 {
+                                if let Some(began) = sit_blink_began {
+                                    // Crisp natural blink: half -> closed (hold) -> half -> open (~260ms total).
+                                    let step = (began.elapsed().as_millis() / 46) as usize;
+                                    let total = n_blink * 2 + 1;
+                                    if step >= total {
                                         sit_blink_began = None;
-                                        sit_next_blink = now + Duration::from_secs_f32(rng.range(2.6, 4.8));
-                                        Some(0)
-                                    } else if steps <= blink_peak {
-                                        Some(steps)
+                                        sit_next_blink = now + Duration::from_secs_f32(rng.range(2.8, 5.0));
+                                        Some(SitFrame::Clip(0))
+                                    } else if step < n_blink {
+                                        Some(SitFrame::Blink(step))
+                                    } else if step == n_blink {
+                                        Some(SitFrame::Blink(n_blink - 1))
                                     } else {
-                                        Some(total - steps)
+                                        Some(SitFrame::Blink(total - 1 - step))
                                     }
                                 } else if now >= sit_next_blink {
                                     sit_blink_began = Some(now);
-                                    Some(0)
+                                    Some(SitFrame::Blink(0))
                                 } else {
-                                    Some(0)
+                                    Some(SitFrame::Clip(0))
                                 }
                             } else {
-                                None
+                                Some(SitFrame::Clip(0))
                             }
                         } else {
                             None
@@ -2008,10 +2027,7 @@ pub fn run() -> Result<()> {
                     };
 
                     // Smoothly blend resting breath/sway out during full video gestures and back in at rest.
-                    let target_rest = if life == Life::Sitting
-                        && matches!(custom_poses.sit, Some(CustomMedia::Video(_)))
-                        && sit_full_playing
-                    {
+                    let target_rest = if calm_sit_video && sit_full_playing {
                         0.0
                     } else {
                         1.0
@@ -2031,7 +2047,7 @@ pub fn run() -> Result<()> {
                         Life::Sitting => {
                             // Alive breathing and gentle sway at rest, smoothly fading out while full video plays.
                             let w = if matches!(custom_poses.sit, Some(CustomMedia::Video(_))) {
-                                if custom_poses.sit_blink_peak.is_some() {
+                                if calm_sit_video {
                                     sit_rest_weight
                                 } else {
                                     0.0

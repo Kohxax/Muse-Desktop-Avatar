@@ -566,9 +566,125 @@ pub enum CustomMedia {
 #[derive(Default)]
 pub struct CustomPoses {
     pub sit: Option<CustomMedia>,
-    pub sit_blink_peak: Option<usize>,
+    pub sit_blink_frames: Vec<Frame>,
     pub pet: Option<CustomMedia>,
     pub lift: Option<CustomMedia>,
+}
+
+fn face_bounds(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = img.dimensions();
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    let mut cnt = 0u32;
+    let y_start = h * 18 / 100;
+    let y_end = h * 62 / 100;
+    let x_start = w * 18 / 100;
+    let x_end = w * 82 / 100;
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            let [r, g, b, a] = img.get_pixel(x, y).0;
+            if a >= 200 && r >= 195 && g >= 165 && b >= 135 && (r as i32 - b as i32) >= 8 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                cnt += 1;
+            }
+        }
+    }
+    if cnt >= 64 && x1 > x0 + 8 && y1 > y0 + 8 {
+        Some((x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+    } else {
+        None
+    }
+}
+
+/// Build pure eye-blink frames composited onto frame 0 so head/body/silhouette never twitch.
+fn build_pure_blink_frames(frames: &[RgbaImage], blink_peak: usize) -> Vec<Frame> {
+    let f0 = &frames[0];
+    let Some((bx0, by0, bw0, bh0)) = face_bounds(f0) else {
+        return Vec::new();
+    };
+    let cx0 = bx0 as f32 + bw0 as f32 * 0.5;
+    let cy0 = by0 as f32 + bh0 as f32 * 0.5;
+    // Soft oval covering the eye band strictly inside the face boundary.
+    let rx = (bw0 as f32 * 0.39).max(4.0);
+    let ry = (bh0 as f32 * 0.28).max(4.0);
+    let eye_cy = by0 as f32 + bh0 as f32 * 0.46;
+
+    // Pick half-closed -> closed frames around `blink_peak`.
+    let half_idx = blink_peak.saturating_sub(2).max(1);
+    let mid_idx = blink_peak.saturating_sub(1).max(1);
+    let indices = if half_idx < mid_idx && mid_idx < blink_peak {
+        vec![half_idx, mid_idx, blink_peak]
+    } else if mid_idx < blink_peak {
+        vec![mid_idx, blink_peak]
+    } else {
+        vec![blink_peak]
+    };
+
+    let (w, h) = f0.dimensions();
+    let mut out_frames = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let src = &frames[idx];
+        let (dx, dy) = if let Some((bx1, by1, bw1, bh1)) = face_bounds(src) {
+            let cx1 = bx1 as f32 + bw1 as f32 * 0.5;
+            let cy1 = by1 as f32 + bh1 as f32 * 0.5;
+            (
+                (cx1 - cx0).round().clamp(-6.0, 6.0) as i32,
+                (cy1 - cy0).round().clamp(-6.0, 6.0) as i32,
+            )
+        } else {
+            (0, 0)
+        };
+
+        let mut comp = f0.clone();
+        let px0 = ((cx0 - rx - 2.0).floor() as i32).max(0) as u32;
+        let px1 = ((cx0 + rx + 2.0).ceil() as i32).min(w as i32 - 1) as u32;
+        let py0 = ((eye_cy - ry - 2.0).floor() as i32).max(0) as u32;
+        let py1 = ((eye_cy + ry + 2.0).ceil() as i32).min(h as i32 - 1) as u32;
+
+        for y in py0..=py1 {
+            let ny = (y as f32 - eye_cy) / ry;
+            for x in px0..=px1 {
+                let nx = (x as f32 - cx0) / rx;
+                let r2 = nx * nx + ny * ny;
+                if r2 >= 1.0 {
+                    continue;
+                }
+                let sx = x as i32 + dx;
+                let sy = y as i32 + dy;
+                if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                    continue;
+                }
+                let dist = r2.sqrt();
+                // Full weight in inner 65%, smoothstep feather to 0 at 100%.
+                let m = if dist <= 0.65 {
+                    1.0
+                } else {
+                    let t = ((1.0 - dist) / 0.35).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let p0 = f0.get_pixel(x, y).0;
+                let p1 = src.get_pixel(sx as u32, sy as u32).0;
+                if p0[3] < 200 || p1[3] < 200 {
+                    continue;
+                }
+                let inv = 1.0 - m;
+                comp.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([
+                        (p0[0] as f32 * inv + p1[0] as f32 * m).round() as u8,
+                        (p0[1] as f32 * inv + p1[1] as f32 * m).round() as u8,
+                        (p0[2] as f32 * inv + p1[2] as f32 * m).round() as u8,
+                        p0[3],
+                    ]),
+                );
+            }
+        }
+        out_frames.push(Frame::pack(comp));
+    }
+    out_frames
 }
 
 /// Detect a gentle blink peak frame near the start of a seated video where the face/eyes change
@@ -644,7 +760,7 @@ fn decode_custom_pose_video(
     height_ratio: f32,
     bottom_ratio: f32,
     seamless_loop: bool,
-) -> Result<(Clip, Option<usize>)> {
+) -> Result<(Clip, Vec<Frame>)> {
     let raw = decode_raw_frames(path)?;
     let max_work = (edge * 2).max(420);
     let mut matted = Vec::with_capacity(raw.len());
@@ -671,10 +787,12 @@ fn decode_custom_pose_video(
     );
     let span = (raw.last().unwrap().0 - raw.first().unwrap().0).max(1) as u64;
     let ms = (span / (raw.len() - 1).max(1) as u64).clamp(16, 120);
-    let blink_peak = if seamless_loop {
+    let blink_frames = if seamless_loop {
         detect_blink_peak(&fitted, ms)
+            .map(|peak| build_pure_blink_frames(&fitted, peak))
+            .unwrap_or_default()
     } else {
-        None
+        Vec::new()
     };
     // Softly blend the final few frames back into frame 0 so looping / returning to rest is seamless.
     if seamless_loop && fitted.len() >= 24 {
@@ -688,7 +806,7 @@ fn decode_custom_pose_video(
         }
     }
     let frames = fitted.into_iter().map(Frame::pack).collect();
-    Ok((Clip { frames, ms }, blink_peak))
+    Ok((Clip { frames, ms }, blink_frames))
 }
 
 fn load_custom_pose_slot(
@@ -698,7 +816,7 @@ fn load_custom_pose_slot(
     height_ratio: f32,
     bottom_ratio: f32,
     seamless_loop: bool,
-) -> (Option<CustomMedia>, Option<usize>) {
+) -> (Option<CustomMedia>, Vec<Frame>) {
     let mp4 = dir.join(format!("{name}.mp4"));
     if mp4.exists() {
         if let Ok((clip, blink)) =
@@ -709,7 +827,7 @@ fn load_custom_pose_slot(
     }
     (
         load_custom_still_ex(dir, name, edge, height_ratio, bottom_ratio).map(CustomMedia::Still),
-        None,
+        Vec::new(),
     )
 }
 
@@ -720,7 +838,7 @@ pub fn load_custom_poses(edge: u32) -> CustomPoses {
         return CustomPoses::default();
     };
     let dir = root.join("custom");
-    let (sit, sit_blink_peak) = load_custom_pose_slot(
+    let (sit, sit_blink_frames) = load_custom_pose_slot(
         &dir,
         "sit",
         edge,
@@ -746,7 +864,7 @@ pub fn load_custom_poses(edge: u32) -> CustomPoses {
     );
     CustomPoses {
         sit,
-        sit_blink_peak,
+        sit_blink_frames,
         pet,
         lift,
     }
@@ -1358,5 +1476,14 @@ mod tests {
             }
         }
         assert_eq!(detect_blink_peak(&frames, 42), Some(13));
+        let pure = build_pure_blink_frames(&frames, 13);
+        assert_eq!(pure.len(), 3);
+        let mut unpacked = RgbaImage::new(40, 40);
+        pure.last().unwrap().unpack_into(&mut unpacked).unwrap();
+        // Outside face oval (e.g. top-left / lower body) remains identical to frame 0.
+        assert_eq!(unpacked.get_pixel(2, 2), frames[0].get_pixel(2, 2));
+        assert_eq!(unpacked.get_pixel(20, 35), frames[0].get_pixel(20, 35));
+        // Eye band inside the face oval adopts the closed-eye pixels from frame 13.
+        assert_eq!(unpacked.get_pixel(20, 15), frames[13].get_pixel(20, 15));
     }
 }
