@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod account;
+mod audio;
 mod avatar;
 mod bluetooth;
 mod chat;

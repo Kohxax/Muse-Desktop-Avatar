@@ -1,4 +1,5 @@
 use crate::{
+    audio::AudioMeter,
     avatar::{self, CALL_IDLE, CELEBRATE, IDLE, MAKING, MOTIONS, WAKING, WORKING},
     chat::{self, Event},
     control::ReactOutcome,
@@ -42,6 +43,7 @@ const TOGGLE_STARTUP: u32 = WM_APP + 9;
 const TOGGLE_CROSS_MONITOR: u32 = WM_APP + 10;
 const WAKE_UP: u32 = WM_APP + 11;
 const SYNC_AVATAR: u32 = WM_APP + 12;
+const TOGGLE_MUSIC_VIBE: u32 = WM_APP + 13;
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -234,6 +236,7 @@ struct Settings {
     topmost: bool,
     autonomy: bool,
     cross_monitor: bool,
+    music_vibe: bool,
 }
 
 impl Default for Settings {
@@ -242,6 +245,7 @@ impl Default for Settings {
             topmost: false,
             autonomy: true,
             cross_monitor: false,
+            music_vibe: false,
         }
     }
 }
@@ -272,6 +276,9 @@ fn load_settings() -> Settings {
     if let Some(b) = v["cross_monitor"].as_bool() {
         s.cross_monitor = b;
     }
+    if let Some(b) = v["music_vibe"].as_bool() {
+        s.music_vibe = b;
+    }
     s
 }
 
@@ -281,6 +288,7 @@ fn save_settings(s: Settings) {
             "topmost": s.topmost,
             "autonomy": s.autonomy,
             "cross_monitor": s.cross_monitor,
+            "music_vibe": s.music_vibe,
         });
         let _ = std::fs::write(path, data.to_string());
     }
@@ -342,6 +350,7 @@ fn context(
     topmost: bool,
     autonomy: bool,
     cross_monitor: bool,
+    music_vibe: bool,
     sleeping: bool,
     startup: bool,
     syncing: bool,
@@ -382,6 +391,12 @@ fn context(
                 },
             TOGGLE_CROSS_MONITOR as _,
             w!("他モニターにも移動"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if music_vibe { MF_CHECKED } else { MF_UNCHECKED },
+            TOGGLE_MUSIC_VIBE as _,
+            w!("音にのる"),
         );
         AppendMenuW(
             menu,
@@ -837,6 +852,8 @@ pub fn run() -> Result<()> {
         let mut topmost = initial.topmost;
         let mut autonomy = initial.autonomy;
         let mut cross_monitor = initial.cross_monitor;
+        let mut music_vibe = initial.music_vibe;
+        let audio_meter = AudioMeter::new(music_vibe);
         let mut syncing = false;
         let mut visible = true;
         let mut dirty = true;
@@ -893,6 +910,17 @@ pub fn run() -> Result<()> {
         let mut tickle_charge = 0.0f32;
         let mut poke_streak = 0u32;
         let mut last_poke = Instant::now() - Duration::from_secs(10);
+
+        // Music vibe state (scalar peak envelope + gentle beat pulse).
+        let mut audio_env = 0.0f32;
+        let mut audio_sustained = 0.0f32;
+        let mut audio_quiet = 0.0f32;
+        let mut music_active = false;
+        let mut beat_pulse = 0.0f32;
+        let mut beat_side = 1.0f32;
+        let mut music_phase = 0.0f32;
+        let mut last_beat = Instant::now() - Duration::from_secs(10);
+        let mut last_music_note = Instant::now() - Duration::from_secs(10);
 
         let switch_life = |life: &mut Life,
                            new_life: Life,
@@ -1227,9 +1255,52 @@ pub fn run() -> Result<()> {
                         }
                     }
 
+                    // 2b. Sample system audio peak for optional gentle music vibe.
+                    if music_vibe {
+                        let peak = audio_meter.peak();
+                        audio_env += (peak - audio_env) * (dt * 4.5).min(1.0);
+                        if peak > 0.025 {
+                            audio_sustained = (audio_sustained + dt).min(10.0);
+                            audio_quiet = 0.0;
+                            if audio_sustained >= 1.2 {
+                                music_active = true;
+                            }
+                        } else if peak < 0.015 {
+                            audio_quiet = (audio_quiet + dt).min(10.0);
+                            audio_sustained = (audio_sustained - dt * 0.6).max(0.0);
+                            if audio_quiet >= 2.5 {
+                                music_active = false;
+                            }
+                        }
+                        beat_pulse = (beat_pulse - dt * 3.6).max(0.0);
+                        if music_active {
+                            music_phase += dt * 4.6;
+                            if peak > 0.05
+                                && (peak - audio_env) > 0.045
+                                && last_beat.elapsed() >= Duration::from_millis(280)
+                            {
+                                last_beat = Instant::now();
+                                beat_side = -beat_side;
+                                beat_pulse = (peak * 1.45).clamp(0.35, 1.0);
+                            }
+                        }
+                    } else {
+                        audio_env = 0.0;
+                        audio_sustained = 0.0;
+                        audio_quiet = 0.0;
+                        music_active = false;
+                        beat_pulse = 0.0;
+                    }
+
                     let is_dragging = drag.as_ref().is_some_and(|d| d.3);
                     let pet_recent = last_pet_input.elapsed() < Duration::from_millis(260);
                     let head_pet_active = last_head_pet.elapsed() < Duration::from_millis(1100);
+                    let vibing_now = music_vibe
+                        && music_active
+                        && visible
+                        && !is_dragging
+                        && !pet_recent
+                        && matches!(life, Life::Idle | Life::Sitting);
 
                     // 2c. Periodically flush completed petting sessions & sync state to journal.
                     if journal_flush.elapsed() >= Duration::from_secs(1) {
@@ -1238,7 +1309,11 @@ pub fn run() -> Result<()> {
                             j.flush_if_idle(false);
                         }
                     }
-                    let (act, ja, expr) = life.journal_info();
+                    let (act, ja, expr) = if vibing_now && life == Life::Idle {
+                        ("vibing", "音にのる", "happy")
+                    } else {
+                        life.journal_info()
+                    };
                     if synced_state != (act, expr) {
                         synced_state = (act, expr);
                         if let Ok(mut j) = journal.lock() {
@@ -1794,9 +1869,10 @@ pub fn run() -> Result<()> {
                         }
                     }
 
-                    // 5. Update springs and pose targets (including quiet nearby-cursor lean).
+                    // 5. Update springs and pose targets (including quiet nearby-cursor lean & music vibe).
                     let quiet_lean = if !is_dragging
                         && !pet_recent
+                        && !vibing_now
                         && matches!(life, Life::Idle | Life::Sitting)
                         && last_global_cursor_move.elapsed() >= Duration::from_millis(550)
                     {
@@ -1921,6 +1997,26 @@ pub fn run() -> Result<()> {
                             extra_y = ((state_secs * 0.85).cos() * 0.5 + 0.5) * 1.5;
                         }
                         _ => {}
+                    }
+
+                    if vibing_now {
+                        let sway_amp = (0.025 + audio_env * 0.07).min(0.055);
+                        extra_tilt += music_phase.sin() * sway_amp + beat_side * beat_pulse * 0.028;
+                        extra_sy -= beat_pulse * 0.032;
+                        extra_y -= beat_pulse * 3.0;
+                        if beat_pulse > 0.32
+                            && last_music_note.elapsed() >= Duration::from_millis(3800)
+                        {
+                            last_music_note = Instant::now();
+                            let px = WIDTH as f32 * 0.5 + rng.range(-36.0, 36.0);
+                            spawn_particle(
+                                &mut particles,
+                                ParticleKind::Note,
+                                px,
+                                TOP as f32 + 16.0,
+                                &mut rng,
+                            );
+                        }
                     }
 
                     // 6. Update particles.
@@ -2370,6 +2466,7 @@ pub fn run() -> Result<()> {
                     topmost,
                     autonomy,
                     cross_monitor,
+                    music_vibe,
                     life == Life::Dozing,
                     startup_enabled(),
                     syncing,
@@ -2415,6 +2512,17 @@ pub fn run() -> Result<()> {
                         topmost,
                         autonomy,
                         cross_monitor,
+                        music_vibe,
+                    });
+                }
+                TOGGLE_MUSIC_VIBE => {
+                    music_vibe = !music_vibe;
+                    audio_meter.set_enabled(music_vibe);
+                    save_settings(Settings {
+                        topmost,
+                        autonomy,
+                        cross_monitor,
+                        music_vibe,
                     });
                 }
                 TOGGLE_STARTUP => {
@@ -2451,6 +2559,7 @@ pub fn run() -> Result<()> {
                         topmost,
                         autonomy,
                         cross_monitor,
+                        music_vibe,
                     });
                 }
                 TOGGLE_AUTONOMY => {
@@ -2459,6 +2568,7 @@ pub fn run() -> Result<()> {
                         topmost,
                         autonomy,
                         cross_monitor,
+                        music_vibe,
                     });
                     occluded_since = None;
                     if !autonomy
