@@ -89,10 +89,10 @@ Once `link.register OK` is printed, launch `target\release\muse-desktop.exe`. WS
 
 ## Usage
 
-- **Interact**: Hover to pet, click to poke, and drag to reposition (position is saved automatically).
+- **Interact**: Slowly pet the head, tickle around the body, click to poke, and drag to reposition (position is saved automatically). Drop near another window's top edge to perch and sit on it.
 - **Right-click** the avatar or system tray icon to access the menu:
   - Show / Hide (`表示` / `非表示`), Sleep / Wake (`おやすみ` / `起こす`)
-  - Always on top (`最前面に固定`), Autonomous movement (`気ままに動く`), Move across monitors (`他モニターにも移動`)
+  - Always on top (`最前面に固定`), Autonomous movement (`気ままに動く`), Move across monitors (`他モニターにも移動`), Vibe to audio (`音にのる`)
   - Launch at startup (`スタートアップに登録`), Update avatar (`アバターを更新`), Reset to bottom-right (`右下に戻す`), Exit (`終了`)
 
 ## Optional Customization
@@ -102,6 +102,7 @@ Open `%LOCALAPPDATA%\Muse-Desktop` in File Explorer and create only the files yo
 | File | Purpose & Format |
 | --- | --- |
 | `custom\sleep.png` | Custom standing-sleep still. Create a `custom` folder and place a full-body image (including feet). Solid white or black backgrounds are removed automatically. Priority order: `sleep.png` → `sleep.webp` → `sleep.jpg` → `sleep.jpeg`. |
+| `custom\sit.*` / `pet.*` / `lift.*` | Custom assets for sitting, head-petted, and dragged/lifted poses. Each slot accepts `.mp4` (priority) or `.png` / `.webp` / `.jpg` / `.jpeg` with automatic white/black background removal. Missing slots fall back to default animations. |
 | `outfit.txt` | Short outfit note shared with Muse (UTF-8, first 120 characters; e.g., `White hoodie and blue skirt`). Does not change avatar visuals. |
 | `sessions.txt` | Additional `session_id` values (UTF-8, one per line) to react to replies outside the main chat. |
 
