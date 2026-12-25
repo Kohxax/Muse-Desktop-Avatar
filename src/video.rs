@@ -566,8 +566,76 @@ pub enum CustomMedia {
 #[derive(Default)]
 pub struct CustomPoses {
     pub sit: Option<CustomMedia>,
+    pub sit_blink_peak: Option<usize>,
     pub pet: Option<CustomMedia>,
     pub lift: Option<CustomMedia>,
+}
+
+/// Detect a gentle blink peak frame near the start of a seated video where the face/eyes change
+/// while the lower body remains still (so idle sitting can blink calmly without lifting legs).
+fn detect_blink_peak(frames: &[RgbaImage], ms: u64) -> Option<usize> {
+    if frames.len() < 16 || (frames.len() as u64).saturating_mul(ms) < 2500 {
+        return None;
+    }
+    let f0 = &frames[0];
+    let (w, h) = f0.dimensions();
+    let min_idx = ((180 / ms.max(1)) as usize).max(2);
+    let max_idx = ((760 / ms.max(1)) as usize).min(frames.len() - 1);
+    if min_idx >= max_idx {
+        return None;
+    }
+
+    let fx0 = w * 25 / 100;
+    let fx1 = w * 75 / 100;
+    let fy0 = h * 24 / 100;
+    let fy1 = h * 56 / 100;
+    let ly0 = h * 60 / 100;
+
+    let mut best: Option<(f32, usize)> = None;
+    for (i, img) in frames.iter().enumerate().take(max_idx + 1).skip(min_idx) {
+        let (mut face_sum, mut face_cnt) = (0u64, 0u64);
+        let (mut lower_sum, mut lower_cnt) = (0u64, 0u64);
+        for y in (fy0..fy1).step_by(2) {
+            for x in (fx0..fx1).step_by(2) {
+                let a = f0.get_pixel(x, y).0;
+                let b = img.get_pixel(x, y).0;
+                if a[3] < 40 && b[3] < 40 {
+                    continue;
+                }
+                let d = (a[0] as i32 - b[0] as i32).abs() as u64
+                    + (a[1] as i32 - b[1] as i32).abs() as u64
+                    + (a[2] as i32 - b[2] as i32).abs() as u64;
+                face_sum += d;
+                face_cnt += 3;
+            }
+        }
+        for y in (ly0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let a = f0.get_pixel(x, y).0;
+                let b = img.get_pixel(x, y).0;
+                if a[3] < 40 && b[3] < 40 {
+                    continue;
+                }
+                let d = (a[0] as i32 - b[0] as i32).abs() as u64
+                    + (a[1] as i32 - b[1] as i32).abs() as u64
+                    + (a[2] as i32 - b[2] as i32).abs() as u64
+                    + (a[3] as i32 - b[3] as i32).abs() as u64;
+                lower_sum += d;
+                lower_cnt += 4;
+            }
+        }
+        if face_cnt == 0 || lower_cnt == 0 {
+            continue;
+        }
+        let face_diff = face_sum as f32 / face_cnt as f32;
+        let lower_diff = lower_sum as f32 / lower_cnt as f32;
+        if lower_diff < 5.5 && face_diff > 1.2 {
+            if best.is_none_or(|(bf, _)| face_diff > bf) {
+                best = Some((face_diff, i));
+            }
+        }
+    }
+    best.map(|(_, idx)| idx)
 }
 
 fn decode_custom_pose_video(
@@ -575,7 +643,8 @@ fn decode_custom_pose_video(
     edge: u32,
     height_ratio: f32,
     bottom_ratio: f32,
-) -> Result<Clip> {
+    seamless_loop: bool,
+) -> Result<(Clip, Option<usize>)> {
     let raw = decode_raw_frames(path)?;
     let max_work = (edge * 2).max(420);
     let mut matted = Vec::with_capacity(raw.len());
@@ -591,9 +660,10 @@ fn decode_custom_pose_video(
         matte_custom_video_frame(&mut img);
         matted.push(img);
     }
-    let fitted = fit_body_sequence(
+    let drift_range = (seamless_loop && matted.len() >= 12).then_some((0, matted.len() - 1));
+    let mut fitted = fit_body_sequence(
         &matted,
-        None,
+        drift_range,
         edge,
         height_ratio,
         bottom_ratio,
@@ -601,8 +671,24 @@ fn decode_custom_pose_video(
     );
     let span = (raw.last().unwrap().0 - raw.first().unwrap().0).max(1) as u64;
     let ms = (span / (raw.len() - 1).max(1) as u64).clamp(16, 120);
+    let blink_peak = if seamless_loop {
+        detect_blink_peak(&fitted, ms)
+    } else {
+        None
+    };
+    // Softly blend the final few frames back into frame 0 so looping / returning to rest is seamless.
+    if seamless_loop && fitted.len() >= 24 {
+        let k = 5usize.min(fitted.len() / 6);
+        let first = fitted[0].clone();
+        let len = fitted.len();
+        for i in 0..k {
+            let t = (i + 1) as f32 / (k + 1) as f32;
+            let dst = len - k + i;
+            fitted[dst] = blend_rgba_premul(&fitted[dst], &first, t);
+        }
+    }
     let frames = fitted.into_iter().map(Frame::pack).collect();
-    Ok(Clip { frames, ms })
+    Ok((Clip { frames, ms }, blink_peak))
 }
 
 fn load_custom_pose_slot(
@@ -611,14 +697,20 @@ fn load_custom_pose_slot(
     edge: u32,
     height_ratio: f32,
     bottom_ratio: f32,
-) -> Option<CustomMedia> {
+    seamless_loop: bool,
+) -> (Option<CustomMedia>, Option<usize>) {
     let mp4 = dir.join(format!("{name}.mp4"));
     if mp4.exists() {
-        if let Ok(clip) = decode_custom_pose_video(&mp4, edge, height_ratio, bottom_ratio) {
-            return Some(CustomMedia::Video(clip));
+        if let Ok((clip, blink)) =
+            decode_custom_pose_video(&mp4, edge, height_ratio, bottom_ratio, seamless_loop)
+        {
+            return (Some(CustomMedia::Video(clip)), blink);
         }
     }
-    load_custom_still_ex(dir, name, edge, height_ratio, bottom_ratio).map(CustomMedia::Still)
+    (
+        load_custom_still_ex(dir, name, edge, height_ratio, bottom_ratio).map(CustomMedia::Still),
+        None,
+    )
 }
 
 /// Load custom pose assets (`sit`, `pet`, `lift`) from `%LOCALAPPDATA%\Muse-Desktop\custom\`.
@@ -628,28 +720,35 @@ pub fn load_custom_poses(edge: u32) -> CustomPoses {
         return CustomPoses::default();
     };
     let dir = root.join("custom");
+    let (sit, sit_blink_peak) = load_custom_pose_slot(
+        &dir,
+        "sit",
+        edge,
+        SIT_BODY_HEIGHT_RATIO,
+        FULL_BODY_BOTTOM_RATIO,
+        true,
+    );
+    let (pet, _) = load_custom_pose_slot(
+        &dir,
+        "pet",
+        edge,
+        FULL_BODY_HEIGHT_RATIO,
+        FULL_BODY_BOTTOM_RATIO,
+        true,
+    );
+    let (lift, _) = load_custom_pose_slot(
+        &dir,
+        "lift",
+        edge,
+        LIFT_BODY_HEIGHT_RATIO,
+        LIFT_BODY_BOTTOM_RATIO,
+        true,
+    );
     CustomPoses {
-        sit: load_custom_pose_slot(
-            &dir,
-            "sit",
-            edge,
-            SIT_BODY_HEIGHT_RATIO,
-            FULL_BODY_BOTTOM_RATIO,
-        ),
-        pet: load_custom_pose_slot(
-            &dir,
-            "pet",
-            edge,
-            FULL_BODY_HEIGHT_RATIO,
-            FULL_BODY_BOTTOM_RATIO,
-        ),
-        lift: load_custom_pose_slot(
-            &dir,
-            "lift",
-            edge,
-            LIFT_BODY_HEIGHT_RATIO,
-            LIFT_BODY_BOTTOM_RATIO,
-        ),
+        sit,
+        sit_blink_peak,
+        pet,
+        lift,
     }
 }
 
@@ -1240,5 +1339,24 @@ mod tests {
         // Solid character interior remains opaque.
         assert_eq!(img.get_pixel(16, 12).0[3], 255);
         assert_eq!(img.get_pixel(11, 24).0[3], 255);
+    }
+
+    #[test]
+    fn detect_blink_peak_finds_face_only_change() {
+        let base = RgbaImage::from_pixel(40, 40, image::Rgba([240, 220, 200, 255]));
+        let mut frames = vec![base.clone(); 80];
+        // Frame 13 (~540ms at 42ms/frame) has darker closed eyes inside the face band only.
+        for y in 13..18 {
+            for x in 14..26 {
+                frames[13].put_pixel(x, y, image::Rgba([40, 30, 30, 255]));
+            }
+        }
+        // Frame 17 has lower body movement (e.g. leg lift) and must be skipped.
+        for y in 26..38 {
+            for x in 10..30 {
+                frames[17].put_pixel(x, y, image::Rgba([40, 30, 30, 255]));
+            }
+        }
+        assert_eq!(detect_blink_peak(&frames, 42), Some(13));
     }
 }

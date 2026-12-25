@@ -44,6 +44,7 @@ const TOGGLE_CROSS_MONITOR: u32 = WM_APP + 10;
 const WAKE_UP: u32 = WM_APP + 11;
 const SYNC_AVATAR: u32 = WM_APP + 12;
 const TOGGLE_MUSIC_VIBE: u32 = WM_APP + 13;
+const TOGGLE_SIT: u32 = WM_APP + 14;
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -351,6 +352,7 @@ fn context(
     autonomy: bool,
     cross_monitor: bool,
     music_vibe: bool,
+    sitting: bool,
     sleeping: bool,
     startup: bool,
     syncing: bool,
@@ -362,6 +364,12 @@ fn context(
             MF_STRING,
             SHOW as _,
             if visible { w!("非表示") } else { w!("表示") },
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            TOGGLE_SIT as _,
+            if sitting { w!("立つ") } else { w!("お座り") },
         );
         AppendMenuW(
             menu,
@@ -639,6 +647,7 @@ fn resolve_frame<'a>(
     head_pet_active: bool,
     elapsed_ms: u64,
     pose_elapsed_ms: u64,
+    sit_frame_override: Option<usize>,
     ping_pong: bool,
 ) -> (FrameSource<'a>, usize, bool, VisualSlot) {
     if is_dragging {
@@ -655,7 +664,13 @@ fn resolve_frame<'a>(
     }
     if life == Life::Sitting {
         if let Some(media) = custom_poses.sit.as_ref() {
-            let (src, stamp) = resolve_custom_media(media, 910_000, elapsed_ms);
+            let (src, stamp) = match (media, sit_frame_override) {
+                (CustomMedia::Video(c), Some(idx)) => {
+                    let idx = idx.min(c.frames.len() - 1);
+                    (FrameSource::Video(&c.frames[idx]), 910_001 + idx)
+                }
+                _ => resolve_custom_media(media, 910_000, elapsed_ms),
+            };
             return (src, stamp, false, VisualSlot::Sit);
         }
     }
@@ -861,6 +876,13 @@ pub fn run() -> Result<()> {
         let mut drag: Option<(POINT, POINT, POINT, bool, i32)> = None;
         // (perched_window_hwnd, rel_x_from_window_left)
         let mut perch: Option<(HWND, i32)> = None;
+        let mut manual_sit = false;
+        // Calm seated video playback: rest at frame 0 with gentle blinks and occasional full play.
+        let mut sit_full_playing = false;
+        let mut sit_full_began = Instant::now();
+        let mut sit_next_full = Instant::now() + Duration::from_secs(3);
+        let mut sit_blink_began: Option<Instant> = None;
+        let mut sit_next_blink = Instant::now() + Duration::from_secs(2);
         let mut dodge_check = Instant::now();
         let mut occluded_since: Option<Instant> = None;
         let mut evade_cooldown = Instant::now() - Duration::from_secs(10);
@@ -1620,7 +1642,7 @@ pub fn run() -> Result<()> {
                                 }
                             }
                             Life::Sitting => {
-                                if autonomy && state_secs >= state_duration {
+                                if autonomy && state_duration > 0.0 && state_secs >= state_duration {
                                     let idle_s = user_idle_secs();
                                     let hour = local_hour();
                                     let late_night = !(6..23).contains(&hour);
@@ -1761,10 +1783,11 @@ pub fn run() -> Result<()> {
                             }
                             Life::WorkingRemote => {
                                 if working_ping.elapsed().as_secs_f32() >= 45.0 {
+                                    let stay_sit = perch.is_some() || manual_sit;
                                     switch_life(
                                         &mut life,
-                                        if perch.is_some() { Life::Sitting } else { Life::Idle },
-                                        rng.range(10.0, 18.0),
+                                        if stay_sit { Life::Sitting } else { Life::Idle },
+                                        if manual_sit { 0.0 } else { rng.range(10.0, 18.0) },
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut dirty,
@@ -1787,10 +1810,17 @@ pub fn run() -> Result<()> {
                                     && state_secs >= state_duration
                                     && user_idle_secs() < 60.0
                                 {
+                                    let stay_sit = perch.is_some() || manual_sit;
                                     switch_life(
                                         &mut life,
-                                        if perch.is_some() { Life::Sitting } else { Life::Greeting },
-                                        if perch.is_some() { 24.0 } else { 3.6 },
+                                        if stay_sit { Life::Sitting } else { Life::Greeting },
+                                        if manual_sit {
+                                            0.0
+                                        } else if perch.is_some() {
+                                            24.0
+                                        } else {
+                                            3.6
+                                        },
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut dirty,
@@ -1834,10 +1864,11 @@ pub fn run() -> Result<()> {
                                     );
                                 }
                                 if state_secs >= state_duration {
+                                    let stay_sit = perch.is_some() || manual_sit;
                                     switch_life(
                                         &mut life,
-                                        if perch.is_some() { Life::Sitting } else { Life::Idle },
-                                        rng.range(10.0, 18.0),
+                                        if stay_sit { Life::Sitting } else { Life::Idle },
+                                        if manual_sit { 0.0 } else { rng.range(10.0, 18.0) },
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut dirty,
@@ -1856,10 +1887,11 @@ pub fn run() -> Result<()> {
                                 if state_secs >= state_duration
                                     || (matches!(life, Life::Hop { .. }) && !autonomy)
                                 {
+                                    let stay_sit = perch.is_some() || manual_sit;
                                     switch_life(
                                         &mut life,
-                                        if perch.is_some() { Life::Sitting } else { Life::Idle },
-                                        rng.range(10.0, 18.0),
+                                        if stay_sit { Life::Sitting } else { Life::Idle },
+                                        if manual_sit { 0.0 } else { rng.range(10.0, 18.0) },
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut dirty,
@@ -1915,14 +1947,74 @@ pub fn run() -> Result<()> {
                     tilt.step(dt);
                     offset_y.step(dt);
 
+                    // Advance calm seated video scheduler (rest at frame 0 + occasional blink + occasional full gesture).
+                    let sit_frame_override = if life == Life::Sitting {
+                        if let Some(CustomMedia::Video(c)) = custom_poses.sit.as_ref() {
+                            if let Some(blink_peak) = custom_poses.sit_blink_peak {
+                                if prev_visual_slot != Some(VisualSlot::Sit) {
+                                    sit_full_playing = false;
+                                    sit_blink_began = None;
+                                    sit_next_full = now + Duration::from_secs_f32(rng.range(1.8, 3.2));
+                                    sit_next_blink = now + Duration::from_secs_f32(rng.range(0.9, 1.7));
+                                }
+                                if sit_full_playing {
+                                    let elapsed = (sit_full_began.elapsed().as_millis() as f32 * 0.90) as u64;
+                                    let idx = (elapsed / c.ms) as usize;
+                                    if idx >= c.frames.len() {
+                                        sit_full_playing = false;
+                                        sit_next_full = now + Duration::from_secs_f32(rng.range(7.0, 14.0));
+                                        sit_next_blink = now + Duration::from_secs_f32(rng.range(2.2, 4.2));
+                                        Some(0)
+                                    } else {
+                                        Some(idx)
+                                    }
+                                } else if now >= sit_next_full {
+                                    sit_full_playing = true;
+                                    sit_full_began = now;
+                                    sit_blink_began = None;
+                                    Some(0)
+                                } else if let Some(began) = sit_blink_began {
+                                    let t = began.elapsed().as_secs_f32() / 0.36;
+                                    if t >= 1.0 {
+                                        sit_blink_began = None;
+                                        sit_next_blink = now + Duration::from_secs_f32(rng.range(2.6, 4.8));
+                                        Some(0)
+                                    } else {
+                                        let tri = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
+                                        Some(((blink_peak as f32) * tri).round() as usize)
+                                    }
+                                } else if now >= sit_next_blink {
+                                    sit_blink_began = Some(now);
+                                    Some(0)
+                                } else {
+                                    Some(0)
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        sit_full_playing = false;
+                        sit_blink_began = None;
+                        None
+                    };
+
                     // Add gentle procedural motion for stroll / standing sleep / sitting / tickle / music vibe.
                     let mut extra_tilt = 0.0f32;
                     let mut extra_y = 0.0f32;
                     let mut extra_sy = 0.0f32;
                     match life {
                         Life::Sitting => {
-                            // Calm, gentle seated breathing.
-                            extra_sy = (state_secs * 1.45).sin() * 0.012;
+                            // Keep video motion crisp during full gesture; use subtle breathing when resting/still.
+                            if matches!(custom_poses.sit, Some(CustomMedia::Video(_))) {
+                                if !sit_full_playing && custom_poses.sit_blink_peak.is_some() {
+                                    extra_sy = (state_secs * 1.25).sin() * 0.006;
+                                }
+                            } else {
+                                extra_sy = (state_secs * 1.45).sin() * 0.012;
+                            }
                         }
                         Life::ReactTickle => {
                             // Giggling wiggle when tickled.
@@ -2031,6 +2123,10 @@ pub fn run() -> Result<()> {
                     // 7. Resolve video/still frame & automatic slot crossfade.
                     let speed = if life == Life::Dozing {
                         0.55
+                    } else if life == Life::Sitting
+                        && matches!(custom_poses.sit, Some(CustomMedia::Video(_)))
+                    {
+                        0.90
                     } else if matches!(life, Life::Evade { .. }) && walk_clips.is_some() {
                         1.42
                     } else {
@@ -2068,6 +2164,7 @@ pub fn run() -> Result<()> {
                         head_pet_active,
                         elapsed_ms,
                         pose_elapsed_ms,
+                        sit_frame_override,
                         ping_pong,
                     );
                     if prev_visual_slot.is_some_and(|prev| prev != slot) {
@@ -2141,6 +2238,7 @@ pub fn run() -> Result<()> {
                             if !*moved {
                                 *moved = true;
                                 perch = None;
+                                manual_sit = false;
                                 pose_began = Instant::now();
                                 if matches!(
                                     life,
@@ -2467,6 +2565,7 @@ pub fn run() -> Result<()> {
                     autonomy,
                     cross_monitor,
                     music_vibe,
+                    life == Life::Sitting,
                     life == Life::Dozing,
                     startup_enabled(),
                     syncing,
@@ -2529,18 +2628,51 @@ pub fn run() -> Result<()> {
                     let enable = !startup_enabled();
                     let _ = set_startup(enable);
                 }
-                TOGGLE_SLEEP => {
-                    if life == Life::Dozing {
+                TOGGLE_SIT => {
+                    if life == Life::Sitting {
+                        manual_sit = false;
                         switch_life(
                             &mut life,
-                            if perch.is_some() { Life::Sitting } else { Life::Greeting },
-                            if perch.is_some() { 26.0 } else { 3.6 },
+                            Life::Idle,
+                            rng.range(10.0, 18.0),
+                            &mut state_began,
+                            &mut state_duration,
+                            &mut dirty,
+                        );
+                        scale_y.vel += 1.4;
+                    } else if life != Life::WorkingRemote {
+                        manual_sit = true;
+                        switch_life(
+                            &mut life,
+                            Life::Sitting,
+                            0.0,
+                            &mut state_began,
+                            &mut state_duration,
+                            &mut dirty,
+                        );
+                        scale_y.vel -= 1.4;
+                    }
+                }
+                TOGGLE_SLEEP => {
+                    if life == Life::Dozing {
+                        let stay_sit = perch.is_some() || manual_sit;
+                        switch_life(
+                            &mut life,
+                            if stay_sit { Life::Sitting } else { Life::Greeting },
+                            if manual_sit {
+                                0.0
+                            } else if perch.is_some() {
+                                26.0
+                            } else {
+                                3.6
+                            },
                             &mut state_began,
                             &mut state_duration,
                             &mut dirty,
                         );
                         offset_y.vel -= 45.0;
                     } else if life != Life::WorkingRemote {
+                        manual_sit = false;
                         // Manual sleep stays asleep until woken or interacted with (duration = 0.0).
                         switch_life(
                             &mut life,
@@ -2594,6 +2726,7 @@ pub fn run() -> Result<()> {
                 RESET | SHOW => {
                     if msg.message == RESET {
                         perch = None;
+                        manual_sit = false;
                         pos = home_on(POINT {
                             x: pos.x + WIDTH / 2,
                             y: pos.y + TOP + EDGE / 2,
