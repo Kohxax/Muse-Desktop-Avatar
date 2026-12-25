@@ -265,6 +265,7 @@ struct Settings {
     autonomy: bool,
     cross_monitor: bool,
     music_vibe: bool,
+    auto_sit: bool,
 }
 
 impl Default for Settings {
@@ -274,6 +275,7 @@ impl Default for Settings {
             autonomy: true,
             cross_monitor: false,
             music_vibe: false,
+            auto_sit: true,
         }
     }
 }
@@ -307,6 +309,9 @@ fn load_settings() -> Settings {
     if let Some(b) = v["music_vibe"].as_bool() {
         s.music_vibe = b;
     }
+    if let Some(b) = v["auto_sit"].as_bool() {
+        s.auto_sit = b;
+    }
     s
 }
 
@@ -317,6 +322,7 @@ fn save_settings(s: Settings) {
             "autonomy": s.autonomy,
             "cross_monitor": s.cross_monitor,
             "music_vibe": s.music_vibe,
+            "auto_sit": s.auto_sit,
         });
         let _ = std::fs::write(path, data.to_string());
     }
@@ -379,7 +385,7 @@ fn context(
     autonomy: bool,
     cross_monitor: bool,
     music_vibe: bool,
-    sitting: bool,
+    auto_sit: bool,
     sleeping: bool,
     startup: bool,
     syncing: bool,
@@ -394,9 +400,9 @@ fn context(
         );
         AppendMenuW(
             menu,
-            MF_STRING,
+            MF_STRING | if auto_sit { MF_CHECKED } else { MF_UNCHECKED },
             TOGGLE_SIT as _,
-            if sitting { w!("立つ") } else { w!("お座り") },
+            w!("通常時もお座りする"),
         );
         AppendMenuW(
             menu,
@@ -923,7 +929,7 @@ pub fn run() -> Result<()> {
         let mut drag: Option<(POINT, POINT, POINT, bool, i32)> = None;
         // (perched_window_hwnd, rel_x_from_window_left)
         let mut perch: Option<(HWND, i32)> = None;
-        let mut manual_sit = false;
+        let mut auto_sit = initial.auto_sit;
         // Calm seated video playback: rest at frame 0 with gentle breathing/sway, native-speed blinks,
         // and occasional full gestures.
         let mut sit_full_playing = false;
@@ -1633,7 +1639,7 @@ pub fn run() -> Result<()> {
                                     } else {
                                         let r = rng.f32();
                                         let doze_p = if late_night { 0.24 } else { 0.09 };
-                                        let sit_p = if custom_poses.sit.is_some() { 0.28 } else { 0.0 };
+                                        let sit_p = if auto_sit && custom_poses.sit.is_some() { 0.28 } else { 0.0 };
                                         if r < doze_p {
                                             (Life::Dozing, rng.range(30.0, 60.0))
                                         } else if r < doze_p + sit_p {
@@ -1845,11 +1851,11 @@ pub fn run() -> Result<()> {
                             }
                             Life::WorkingRemote => {
                                 if working_ping.elapsed().as_secs_f32() >= 45.0 {
-                                    let stay_sit = perch.is_some() || manual_sit;
+                                    let stay_sit = perch.is_some();
                                     switch_life(
                                         &mut life,
                                         if stay_sit { Life::Sitting } else { Life::Idle },
-                                        if manual_sit { 0.0 } else { rng.range(10.0, 18.0) },
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut dirty,
@@ -1872,13 +1878,11 @@ pub fn run() -> Result<()> {
                                     && state_secs >= state_duration
                                     && user_idle_secs() < 60.0
                                 {
-                                    let stay_sit = perch.is_some() || manual_sit;
+                                    let stay_sit = perch.is_some();
                                     switch_life(
                                         &mut life,
                                         if stay_sit { Life::Sitting } else { Life::Greeting },
-                                        if manual_sit {
-                                            0.0
-                                        } else if perch.is_some() {
+                                        if stay_sit {
                                             24.0
                                         } else {
                                             3.6
@@ -1926,11 +1930,11 @@ pub fn run() -> Result<()> {
                                     );
                                 }
                                 if state_secs >= state_duration {
-                                    let stay_sit = perch.is_some() || manual_sit;
+                                    let stay_sit = perch.is_some();
                                     switch_life(
                                         &mut life,
                                         if stay_sit { Life::Sitting } else { Life::Idle },
-                                        if manual_sit { 0.0 } else { rng.range(10.0, 18.0) },
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut dirty,
@@ -1949,11 +1953,11 @@ pub fn run() -> Result<()> {
                                 if state_secs >= state_duration
                                     || (matches!(life, Life::Hop { .. }) && !autonomy)
                                 {
-                                    let stay_sit = perch.is_some() || manual_sit;
+                                    let stay_sit = perch.is_some();
                                     switch_life(
                                         &mut life,
                                         if stay_sit { Life::Sitting } else { Life::Idle },
-                                        if manual_sit { 0.0 } else { rng.range(10.0, 18.0) },
+                                        rng.range(10.0, 18.0),
                                         &mut state_began,
                                         &mut state_duration,
                                         &mut dirty,
@@ -2325,7 +2329,6 @@ pub fn run() -> Result<()> {
                                 if perch.take().is_some() && !topmost {
                                     apply_zorder(hwnd, false);
                                 }
-                                manual_sit = false;
                                 pose_began = Instant::now();
                                 if matches!(
                                     life,
@@ -2662,7 +2665,7 @@ pub fn run() -> Result<()> {
                     autonomy,
                     cross_monitor,
                     music_vibe,
-                    life == Life::Sitting,
+                    auto_sit,
                     life == Life::Dozing,
                     startup_enabled(),
                     syncing,
@@ -2709,6 +2712,7 @@ pub fn run() -> Result<()> {
                         autonomy,
                         cross_monitor,
                         music_vibe,
+                        auto_sit,
                     });
                 }
                 TOGGLE_MUSIC_VIBE => {
@@ -2719,6 +2723,7 @@ pub fn run() -> Result<()> {
                         autonomy,
                         cross_monitor,
                         music_vibe,
+                        auto_sit,
                     });
                 }
                 TOGGLE_STARTUP => {
@@ -2726,8 +2731,15 @@ pub fn run() -> Result<()> {
                     let _ = set_startup(enable);
                 }
                 TOGGLE_SIT => {
-                    if life == Life::Sitting {
-                        manual_sit = false;
+                    auto_sit = !auto_sit;
+                    save_settings(Settings {
+                        topmost,
+                        autonomy,
+                        cross_monitor,
+                        music_vibe,
+                        auto_sit,
+                    });
+                    if !auto_sit && perch.is_none() && life == Life::Sitting {
                         switch_life(
                             &mut life,
                             Life::Idle,
@@ -2737,28 +2749,15 @@ pub fn run() -> Result<()> {
                             &mut dirty,
                         );
                         scale_y.vel += 1.4;
-                    } else if life != Life::WorkingRemote {
-                        manual_sit = true;
-                        switch_life(
-                            &mut life,
-                            Life::Sitting,
-                            0.0,
-                            &mut state_began,
-                            &mut state_duration,
-                            &mut dirty,
-                        );
-                        scale_y.vel -= 1.4;
                     }
                 }
                 TOGGLE_SLEEP => {
                     if life == Life::Dozing {
-                        let stay_sit = perch.is_some() || manual_sit;
+                        let stay_sit = perch.is_some();
                         switch_life(
                             &mut life,
                             if stay_sit { Life::Sitting } else { Life::Greeting },
-                            if manual_sit {
-                                0.0
-                            } else if perch.is_some() {
+                            if stay_sit {
                                 26.0
                             } else {
                                 3.6
@@ -2769,7 +2768,6 @@ pub fn run() -> Result<()> {
                         );
                         offset_y.vel -= 45.0;
                     } else if life != Life::WorkingRemote {
-                        manual_sit = false;
                         // Manual sleep stays asleep until woken or interacted with (duration = 0.0).
                         switch_life(
                             &mut life,
@@ -2789,6 +2787,7 @@ pub fn run() -> Result<()> {
                         autonomy,
                         cross_monitor,
                         music_vibe,
+                        auto_sit,
                     });
                 }
                 TOGGLE_AUTONOMY => {
@@ -2798,6 +2797,7 @@ pub fn run() -> Result<()> {
                         autonomy,
                         cross_monitor,
                         music_vibe,
+                        auto_sit,
                     });
                     occluded_since = None;
                     if !autonomy
@@ -2823,7 +2823,6 @@ pub fn run() -> Result<()> {
                 RESET | SHOW => {
                     if msg.message == RESET {
                         perch = None;
-                        manual_sit = false;
                         pos = home_on(POINT {
                             x: pos.x + WIDTH / 2,
                             y: pos.y + TOP + EDGE / 2,

@@ -91,7 +91,7 @@ Once `link.register OK` is printed, launch `target\release\muse-desktop.exe`. WS
 
 - **Interact**: Slowly pet the head, tickle around the body, click to poke, and drag to reposition (position is saved automatically). Drop near another window's top edge to perch and sit on it.
 - **Right-click** the avatar or system tray icon to access the menu:
-  - Show / Hide (`表示` / `非表示`), Sit / Stand (`お座り` / `立つ`), Sleep / Wake (`おやすみ` / `起こす`)
+  - Show / Hide (`表示` / `非表示`), Sit automatically when idle (`通常時もお座りする`), Sleep / Wake (`おやすみ` / `起こす`)
   - Always on top (`最前面に固定`), Autonomous movement (`気ままに動く`), Move across monitors (`他モニターにも移動`), Vibe to audio (`音にのる`)
   - Launch at startup (`スタートアップに登録`), Update avatar (`アバターを更新`), Reset to bottom-right (`右下に戻す`), Exit (`終了`)
 
